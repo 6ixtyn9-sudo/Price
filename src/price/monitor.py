@@ -147,11 +147,15 @@ def _load_explicit_monitored_slices() -> Optional[List[dict]]:
 
 
 def get_default_monitored_slices() -> List[dict]:
-    return (
-        _load_explicit_monitored_slices()
-        or _load_clean_survivor_monitored_slices()
-        or DEFAULT_MONITORED_SLICES
-    )
+    explicit = _load_explicit_monitored_slices()
+    if explicit is not None:
+        return explicit
+    print("monitor: monitored_slices.csv not present; falling back to candidate_leaderboard.csv clean_survivor set.")
+    dynamic = _load_clean_survivor_monitored_slices()
+    if dynamic is not None:
+        return dynamic
+    print("monitor: candidate_leaderboard.csv clean_survivor empty; falling back to hardcoded DEFAULT_MONITORED_SLICES.")
+    return DEFAULT_MONITORED_SLICES
 
 
 def _drop_incomplete_intraday_rows(df: pd.DataFrame, timeframe: str) -> pd.DataFrame:
