@@ -7348,6 +7348,17 @@ Following realized P&L attribution (`-$1,834.13` across `311` round-trips; Alpac
   1. Remove the remaining 8 archived `>=25 MB` CSVs in `localdata/research/` (`~327 MB` total): `git rm -rf localdata/research && git commit -m "chore: remove archived research CSVs"`
   2. Apply `workflow-patches/live_capture_equities.yml.txt` to `.github/workflows/live_capture_equities.yml` and disable/delete `.github/workflows/{research_refresh_equities,research_refresh_crypto,research_refresh_futures,live_capture_crypto,live_capture_futures}.yml`.
 
+### 2026-11-29 — Pre-specified daily strategy suite, event-driven portfolio backtester, and near-close execution gate
+
+Added three low-DOF daily US-equity strategies (`dual_sleeve`, `hierarchical`, `etf_momentum`) sharing a single causal indicator panel across research and live execution, wired into `paper_trade.py` behind an NYSE near-close execution window while keeping `localdata/HALT_TRADING.flag` active until real-bar validation passes:
+
+- **`src/price/strategies.py`:**
+  - `etf_momentum` — skip-week risk-adjusted dual momentum across liquid macro/sector ETFs (`max_per_cluster=1`, hysteresis rank buffer), rotating to uptrending defensive havens (`GLD`, `IEF`, `TLT` above `SMA` with positive medium-term return) or cash in confirmed `SPY` bear regimes.
+  - `dual_sleeve` — combines the cross-sectional ETF trend sleeve with a bull-regime oversold ETF pullback sleeve exiting on short-term mean-reversion recovery.
+  - `hierarchical` — three-tier top-down conditioning (`SPY` regime → top-half Sector ETF relative strength → uptrending liquid leader pullback with single-day shock filter against earnings gaps).
+  - `scan_strategy_signals` — live adapter running `check_exits` and `reconcile_stops` across all open equity positions (preserving legacy `SPG` without foreign-strategy liquidation) while gating new daily entries through volatility R-sizing, cluster `risk_group_key`, GICS sector caps, blackout calendar, and `HALT_TRADING.flag`.
+- **`src/price/backtest.py` & `scripts/evaluate_strategies.py`:** Event-driven daily portfolio backtester comparing `dual_sleeve`, `hierarchical`, and `etf_momentum` against cost-matched `SPY` buy-and-hold under both `near_close` and `next_open` execution, reporting full-sample, trailing out-of-sample, macro regime attribution, and `N=3` Deflated Sharpe Ratio readiness verdicts.
+- **`scripts/paper_trade.py` (`--strategy`, `--near-close-minutes`):** Added `is_nyse_near_close()` (DST-, holiday-, and early-close aware via `pandas_market_calendars`) so daily entries and strategy rebalance exits only submit during the final minutes before NYSE session close while GTC stops and urgent watchdog exits remain active throughout RTH.
 
 
 
