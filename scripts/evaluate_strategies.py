@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import asdict
 import faulthandler
+import glob
 import json
 import os
 from pathlib import Path
@@ -50,19 +51,80 @@ _NATIVE_PROBE_SNIPPET = (
     "import os, sys, tempfile\n"
     "sys.modules['bottleneck'] = None\n"
     "sys.modules['numexpr'] = None\n"
-    "import numpy as np, pandas as pd, pyarrow.parquet, yfinance\n"
-    "s = pd.Series(np.arange(12, dtype=float)).rolling(3).mean()\n"
+    "import numpy as np, pandas as pd, pyarrow.parquet, pandas_market_calendars, yfinance\n"
+    "idx = pd.date_range('1990-01-01', periods=12, freq='B', tz='UTC')\n"
+    "s = pd.Series(np.arange(12, dtype=float), index=idx).rolling(3).mean()\n"
     "with tempfile.NamedTemporaryFile(suffix='.parquet') as fh:\n"
-    "    pd.DataFrame({'x': s}).to_parquet(fh.name, index=False)\n"
+    "    pd.DataFrame({'ts': idx, 'x': s.to_numpy()}).to_parquet(fh.name, index=False)\n"
     "    pd.read_parquet(fh.name, use_threads=False)\n"
 )
 
+# Prebuilt-wheel set for Python >= 3.13 (e.g. Codespaces Python 3.14), where
+# pandas 2.2.3 has no cp314 wheel and sdist builds segfault in pandas_datetime.c.
+_MODERN_PYTHON_PACKAGES = [
+    "alpaca-py==0.43.5",
+    "pandas==2.3.3",
+    "duckdb==1.5.4",
+    "pyarrow==24.0.0",
+    "python-dotenv==1.2.2",
+    "pandas_market_calendars==5.4.0",
+    "requests==2.33.0",
+    "yfinance==1.5.1",
+    "numpy==2.4.6",
+    "scipy==1.17.1",
+    "pytest==9.0.3",
+]
+
+
+def _find_lockfile_compatible_python() -> Path | None:
+    """Locate a Python 3.11 or 3.12 interpreter with `venv` + `ensurepip` if installed."""
+    candidates: list[str] = []
+    for name in ("python3.12", "python3.11"):
+        found = shutil.which(name)
+        if found:
+            candidates.append(found)
+    search_patterns = [
+        "/usr/local/python/3.12*/bin/python3",
+        "/opt/python/3.12*/bin/python3",
+        "/home/codespace/.python/3.12*/bin/python3",
+        os.path.expanduser("~/.pyenv/versions/3.12*/bin/python3"),
+        "/usr/local/python/3.11*/bin/python3",
+        "/opt/python/3.11*/bin/python3",
+        "/home/codespace/.python/3.11*/bin/python3",
+        os.path.expanduser("~/.pyenv/versions/3.11*/bin/python3"),
+        "/usr/bin/python3.12",
+        "/usr/bin/python3.11",
+    ]
+    for pattern in search_patterns:
+        candidates.extend(sorted(glob.glob(pattern), reverse=True))
+    candidates.append(sys.executable)
+
+    seen: set[str] = set()
+    check_code = (
+        "import ensurepip, sys, venv; "
+        "raise SystemExit(0 if sys.version_info[:2] in ((3, 11), (3, 12)) else 1)"
+    )
+    for raw in candidates:
+        if not raw or raw in seen or not os.path.exists(raw):
+            continue
+        seen.add(raw)
+        proc = subprocess.run(
+            [raw, "-c", check_code],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return Path(raw)
+    return None
+
 
 def _probe_native_stack(python_bin: Path) -> int:
-    """Return 0 when `python_bin` imports and runs NumPy/Pandas/PyArrow without faulting."""
+    """Return 0 when `python_bin` imports and runs NumPy/Pandas/PyArrow/Calendars cleanly."""
     if not python_bin.exists():
         return 127
     env = os.environ.copy()
+    env["PYTHONNOUSERSITE"] = "1"
     env.setdefault("OMP_NUM_THREADS", "1")
     env.setdefault("OPENBLAS_NUM_THREADS", "1")
     env.setdefault("MKL_NUM_THREADS", "1")
@@ -78,21 +140,35 @@ def _probe_native_stack(python_bin: Path) -> int:
 
 
 def _bootstrap_isolated_venv(venv_dir: Path, lock_path: Path) -> Path:
-    """Create or rebuild `.venv` pinned to `requirements.lock`."""
+    """Create or rebuild `.venv` using Python 3.12/3.11 + lockfile, or binary wheels on Python >= 3.13."""
     venv_python = venv_dir / "bin" / "python"
     if venv_dir.exists():
         shutil.rmtree(venv_dir)
-    print(f"Creating isolated virtualenv at {venv_dir}...", flush=True)
-    subprocess.run([sys.executable, "-m", "venv", str(venv_dir)], check=True)
-    subprocess.run([str(venv_python), "-m", "pip", "install", "--upgrade", "pip"], check=True)
-    if lock_path.exists():
-        subprocess.run(
+
+    preferred_host = _find_lockfile_compatible_python()
+    host_python = preferred_host if preferred_host is not None else Path(sys.executable)
+    print(f"Creating isolated virtualenv at {venv_dir} using {host_python}...", flush=True)
+    subprocess.run([str(host_python), "-m", "venv", str(venv_dir)], check=True)
+
+    pip_env = os.environ.copy()
+    pip_env["PYTHONNOUSERSITE"] = "1"
+    subprocess.run([str(venv_python), "-m", "pip", "install", "--upgrade", "pip"], env=pip_env, check=True)
+
+    if preferred_host is not None and lock_path.exists():
+        lock_res = subprocess.run(
             [str(venv_python), "-m", "pip", "install", "--require-hashes", "-r", str(lock_path)],
-            check=True,
+            env=pip_env,
+            check=False,
         )
-    else:
-        req_path = REPO_ROOT / "requirements.txt"
-        subprocess.run([str(venv_python), "-m", "pip", "install", "-r", str(req_path)], check=True)
+        if lock_res.returncode == 0:
+            return venv_python
+        print("Lockfile install did not match interpreter ABI; installing prebuilt binary wheels...", flush=True)
+
+    subprocess.run(
+        [str(venv_python), "-m", "pip", "install", "--prefer-binary", *_MODERN_PYTHON_PACKAGES],
+        env=pip_env,
+        check=True,
+    )
     return venv_python
 
 
@@ -111,6 +187,7 @@ def _ensure_clean_runtime() -> None:
         if _probe_native_stack(venv_python) == 0:
             env = os.environ.copy()
             env["PRICE_EVAL_BOOTSTRAPPED"] = "1"
+            env["PYTHONNOUSERSITE"] = "1"
             env["PYTHONPATH"] = str(SRC_DIR)
             os.execve(str(venv_python), [str(venv_python), str(Path(__file__).resolve()), *sys.argv[1:]], env)
 
@@ -121,8 +198,8 @@ def _ensure_clean_runtime() -> None:
 
     reason = f"signal {-rc}" if rc < 0 else f"exit code {rc}"
     print(
-        f"Native stack probe failed in {active_python} ({reason} — typically a global "
-        "Codespaces NumPy/Pandas/PyArrow binary mismatch). Bootstrapping clean .venv...",
+        f"Native stack probe failed in {active_python} ({reason} — e.g. Python 3.14 "
+        "pandas==2.2.3 datetime C-ABI crash or global binary mismatch). Bootstrapping clean .venv...",
         flush=True,
     )
     target_python = _bootstrap_isolated_venv(venv_dir, lock_path)
@@ -132,6 +209,7 @@ def _ensure_clean_runtime() -> None:
 
     env = os.environ.copy()
     env["PRICE_EVAL_BOOTSTRAPPED"] = "1"
+    env["PYTHONNOUSERSITE"] = "1"
     env["PYTHONPATH"] = str(SRC_DIR)
     os.execve(str(target_python), [str(target_python), str(Path(__file__).resolve()), *sys.argv[1:]], env)
 
@@ -171,6 +249,7 @@ def _maybe_ingest_missing(days: int) -> None:
     capture_script = REPO_ROOT / "scripts" / "capture_bars.py"
     batch_size = 20
     env = os.environ.copy()
+    env["PYTHONNOUSERSITE"] = "1"
     env["PYTHONPATH"] = str(SRC_DIR)
 
     total_batches = (len(missing) + batch_size - 1) // batch_size
@@ -214,6 +293,7 @@ def _load_vix_isolated():
         return cached
 
     env = os.environ.copy()
+    env["PYTHONNOUSERSITE"] = "1"
     env["PYTHONPATH"] = str(SRC_DIR)
     subprocess.run(
         [sys.executable, "-c", "from price.external_data import fetch_vix_daily; fetch_vix_daily()"],

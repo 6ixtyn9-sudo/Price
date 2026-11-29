@@ -199,3 +199,34 @@ def test_needs_symbol_backfill_detects_short_and_corrupt_partitions(tmp_path):
 
     long_df = pd.DataFrame({"bar_ts_utc": pd.bdate_range("2021-01-04", periods=1260, tz="UTC")})
     assert cli._needs_symbol_backfill("QQQ", 1825, lambda s, t: long_df, wh_dir) is False
+
+
+def test_bootstrap_venv_falls_back_to_modern_wheels_without_lockfile_python(tmp_path, monkeypatch):
+    import evaluate_strategies as cli
+
+    assert "pandas_market_calendars" in cli._NATIVE_PROBE_SNIPPET
+    assert "date_range" in cli._NATIVE_PROBE_SNIPPET
+    assert any(pkg.startswith("pandas==2.3.") for pkg in cli._MODERN_PYTHON_PACKAGES)
+
+    calls = []
+
+    def _fake_run(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+
+        class _Res:
+            returncode = 0
+
+        return _Res()
+
+    monkeypatch.setattr(cli, "_find_lockfile_compatible_python", lambda: None)
+    monkeypatch.setattr(cli.subprocess, "run", _fake_run)
+
+    venv_dir = tmp_path / ".venv"
+    lock_path = tmp_path / "requirements.lock"
+    lock_path.write_text("# lock\n")
+    out_py = cli._bootstrap_isolated_venv(venv_dir, lock_path)
+
+    assert out_py == venv_dir / "bin" / "python"
+    pip_install_cmds = [c for c, _ in calls if "install" in c and "--prefer-binary" in c]
+    assert len(pip_install_cmds) == 1
+    assert "pandas==2.3.3" in pip_install_cmds[0]
