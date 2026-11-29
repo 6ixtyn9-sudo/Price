@@ -41,6 +41,13 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: localdata/warehouse
+          # Lane-scoped namespace (2026-08-07): the three live-capture lanes
+          # used to share one bare restore prefix, so equities could boot
+          # from the futures lane's warehouse (observed 2026-08-07:
+          # research-warehouse-v4-Linux-live-capture-futures-* restored on
+          # the equities run). Each lane now reads and writes only its own
+          # saves. First restore after this change is cold by design; the
+          # capture below rebuilds the lane's warehouse in-run.
           key: research-warehouse-v4-${{ runner.os }}-live-capture-equities-${{ github.run_id }}
           restore-keys: |
             research-warehouse-v4-${{ runner.os }}-live-capture-equities-
@@ -80,7 +87,13 @@ jobs:
             exit 1
           fi
 
-      - name: Ingest universe data (plus any open equity positions)
+      # Sync first so any candidate book change from the latest research merge
+      # is included in this run's warehouse capture, not delayed until the
+      # next hourly pass.
+      - name: Sync monitored slices and edge metrics before capture
+        run: python3 scripts/sync_monitored.py
+
+      - name: Ingest universe data
         env:
           ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
           ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
@@ -89,15 +102,29 @@ jobs:
           MONITORED_SYMBOLS=$(python3 -c "import pandas as pd, os; print(' '.join(sorted(pd.read_csv('localdata/monitored_slices.csv')['symbol'].unique()))) if os.path.exists('localdata/monitored_slices.csv') else ''")
           SYMBOLS=$(echo "${{ inputs.live_symbols }} $MONITORED_SYMBOLS" | tr ' ' '\n' | grep -v '^$' | sort -u | tr '\n' ' ')
           echo "Capturing data for active symbols: $SYMBOLS"
+          # Defer post-processing until the 15m pass; capture_bars owns the
+          # resample/adjustment phase, so no second build_warehouse pass is needed.
           python scripts/capture_bars.py --symbols $SYMBOLS --timeframes 1d --days 1825 --skip-postprocess
           python scripts/capture_bars.py --symbols $SYMBOLS --timeframes 15m --days 365
 
-      - name: Run paper trade (stops/exits + monitored book)
+      # ROI pass (2026-10): fill expected-return coverage gaps from the
+      # research leaderboards before sizing runs. Existing curated rows in
+      # monitored_edge_metrics.csv are never overwritten; idempotent.
+      - name: Build expected-return coverage for sizing
+        run: python scripts/build_expected_returns.py
+
+      - name: Run paper trade using repository monitor list
         env:
           ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
           ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
           TIINGO_API_KEY: ${{ secrets.TIINGO_API_KEY }}
         run: |
+          # ROI pass (2026-10): 1h shorts pool-gated (negative live
+          # expectancy); shadow-demoted slices blocked; tail watchdog
+          # force-exits non-winners at 3x horizon / -2R / 45d no-context.
+          # --equal-notional freezes conviction sizing: calibration on
+          # realized data is unproven (see scripts/calibration_report.py).
+          # Remove it only when that report verdicts 'calibrated'.
           python scripts/paper_trade.py \
             --max-notional 2500 --max-open 20 --max-daily-loss 500 \
             --cooldown-seconds 3600 --auto-sizing-equity --risk-fraction 0.005 \
@@ -130,9 +157,14 @@ jobs:
         run: |
           python scripts/live_forward_returns.py --universe-source monitored
 
+      # ROI pass (2026-10): advance the shadow-demotion ledger on the
+      # forward returns just captured. Demotions written here gate entries
+      # from the NEXT run (paper_trade.py --shadow-gate reads the CSV).
       - name: Update shadow demotion ledger
         run: python scripts/shadow_gate.py
 
+      # Audit-only: surface stale unmatched lots in the run log. Never
+      # blocks the workflow; the live force-exit is the exit watchdog.
       - name: ROI watchdog audit (unmatched lots)
         continue-on-error: true
         run: python scripts/roi_watchdog.py --max-lot-age-days 30
@@ -172,6 +204,9 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: localdata/warehouse
+          # Own-lane save, paired with the lane-scoped restore above; this
+          # lane previously never saved its warehouse at all, which is why
+          # it always consumed other lanes' caches.
           key: research-warehouse-v4-${{ runner.os }}-live-capture-equities-${{ github.run_id }}
 
       - name: Commit workflow outputs
@@ -179,8 +214,17 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
+          # Block auto-commit on runaway row-count growth.
           python scripts/delta_spike_guard.py
 
+          # Commit all generated intelligence AND operational broker/paper state.
+          # The ops cache is a speed layer; these files are also committed
+          # so the journal survives cache eviction and runner ephemeral-fs loss.
+          # Previously the journal was cache-only, meaning any trade that
+          # entered and exited within a single scan cycle (or whose cache save
+          # raced with a commit) was lost — unrecoverable except as
+          # UNATTRIBUTED_BROKER_FILL backfill rows. See HANDOVER.md
+          # session update 2026-07-21.
           files=(
             localdata/live_forward_returns.csv
             localdata/monitored_edge_metrics.csv
