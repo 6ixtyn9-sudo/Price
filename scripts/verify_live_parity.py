@@ -23,7 +23,11 @@ import os
 from pathlib import Path
 import sys
 import tempfile
-from typing import Dict, List, Mapping
+from typing import TYPE_CHECKING, Dict, List, Mapping, Tuple
+
+if TYPE_CHECKING:
+    import pandas as pd
+    from price.strategies import StrategyParameters
 
 for _thread_var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
     os.environ.setdefault(_thread_var, "1")
@@ -108,6 +112,395 @@ def build_synthetic_parity_frames(total_sessions: int = 260) -> Dict[str, "pd.Da
             }
         )
     return frames
+
+
+def _replay_stateful_live_vs_engine(
+    engine_frames: Mapping[str, "pd.DataFrame"],
+    wh_dir: Path,
+    vix_df: "pd.DataFrame",
+    params: "StrategyParameters",
+) -> Tuple[List[str], int, int]:
+    """Run stateful day-by-day live execution (`scan_strategy_signals` + journal + stops)
+    and compare trade-for-trade against `run_portfolio_backtest(execution_timing='live_delayed')`.
+    """
+    import math
+    import pandas as pd
+
+    from price.backtest import BacktestConfig, run_portfolio_backtest
+    from price.config import ETF_SYMBOLS
+    import price.risk_limits as rl
+    import price.stops as stops_mod
+    import price.strategies as st
+    from price.strategies import (
+        BENCHMARK_SYMBOL,
+        LOCKED_DEPLOYMENT_STRATEGY,
+        build_symbol_panel,
+        scan_strategy_signals,
+        snapshot_from_panel,
+    )
+    import price.trading as tr
+
+    engine_cfg = BacktestConfig(
+        initial_equity=100_000.0,
+        max_open_positions=5,
+        max_position_weight=0.25,
+        risk_fraction_per_trade=0.005,
+        max_aggregate_open_risk_pct=0.03,
+        max_positions_per_sector=2,
+        max_positions_per_cluster=2,
+        trail_atr_multiple=3.0,
+        breakeven_trigger_r=1.0,
+        etf_leg_cost_bps=2.0,
+        stock_leg_cost_bps=5.0,
+        execution_timing="live_delayed",
+        missing_bar_liquidation_grace=params.missing_bar_liquidation_grace,
+    )
+
+    engine_panel = build_symbol_panel(engine_frames, params=params)
+    bt_res = run_portfolio_backtest(
+        LOCKED_DEPLOYMENT_STRATEGY,
+        engine_frames,
+        config=engine_cfg,
+        params=params,
+        vix_series=vix_df,
+        panel=engine_panel,
+    )
+
+    sim_dates = list(engine_panel[BENCHMARK_SYMBOL].index[engine_cfg.warmup_bars :])
+    if len(sim_dates) < 2:
+        return ["insufficient_stateful_sim_dates"], 0, 0
+
+    # Reset operational files & clear warehouse directory before stateful replay
+    Path(tr.TRADE_JOURNAL_PATH).unlink(missing_ok=True)
+    stops_mod.STOP_STATE_PATH.unlink(missing_ok=True)
+    rl.COOLDOWN_JOURNAL_PATH.unlink(missing_ok=True)
+    stops_mod.STOPOUT_JOURNAL_PATH.unlink(missing_ok=True)
+    for child in wh_dir.glob("symbol=*"):
+        for pq in child.rglob("*.parquet"):
+            pq.unlink(missing_ok=True)
+
+    live_cash = float(engine_cfg.initial_equity)
+    live_open_lots: Dict[str, dict] = {}
+    live_trades: List[dict] = []
+    journal_rows: List[dict] = []
+    stale_warnings_seen = 0
+
+    def _leg_cost(sym: str) -> float:
+        bps = engine_cfg.etf_leg_cost_bps if sym in ETF_SYMBOLS else engine_cfg.stock_leg_cost_bps
+        return max(0.0, float(bps)) / 10_000.0
+
+    def _flush_journal() -> None:
+        if journal_rows:
+            pd.DataFrame(journal_rows).to_csv(tr.TRADE_JOURNAL_PATH, index=False)
+        else:
+            Path(tr.TRADE_JOURNAL_PATH).unlink(missing_ok=True)
+
+    def _current_pos_df(snap_metrics: Mapping[str, object]) -> "pd.DataFrame":
+        if not live_open_lots:
+            return pd.DataFrame()
+        rows = []
+        for sym, lot in live_open_lots.items():
+            cur_px = (
+                float(snap_metrics[sym].close_adj)
+                if sym in snap_metrics
+                else float(lot["last_known_close"])
+            )
+            rows.append(
+                {
+                    "symbol": sym,
+                    "qty": float(lot["qty"]),
+                    "side": "long",
+                    "avg_entry_price": float(lot["entry_price"]),
+                    "current_price": cur_px,
+                    "market_value": float(lot["qty"]) * cur_px,
+                }
+            )
+        return pd.DataFrame(rows)
+
+    current_snap_metrics: Mapping[str, object] = {}
+    st.get_open_positions = lambda: _current_pos_df(current_snap_metrics)
+    tr.get_open_positions = lambda: _current_pos_df(current_snap_metrics)
+    st.get_open_orders = lambda: pd.DataFrame()
+
+    for idx in range(1, len(sim_dates)):
+        sig_day = pd.Timestamp(sim_dates[idx - 1]).normalize()
+        day = pd.Timestamp(sim_dates[idx]).normalize()
+        snap_today = snapshot_from_panel(engine_panel, day, vix_series=vix_df)
+        current_snap_metrics = snap_today.metrics
+
+        # Step 1: Intraday resting broker stops & high-water ratchets on `day`
+        stop_states = stops_mod.load_stop_states()
+        for sym in list(live_open_lots.keys()):
+            lot = live_open_lots[sym]
+            m_now = snap_today.metrics.get(sym)
+            if m_now is None:
+                continue
+            lot["last_known_close"] = float(m_now.close_adj)
+            st_state = stop_states.get(sym)
+            if st_state is None:
+                continue
+
+            if lot["entry_date"] < day and m_now.low_adj <= st_state.current_stop_price:
+                stop_raw_px = min(float(m_now.open_adj), float(st_state.current_stop_price))
+                fill_px = stop_raw_px * (1.0 - _leg_cost(sym))
+                live_cash += float(lot["qty"]) * fill_px
+                live_trades.append(
+                    {
+                        "symbol": sym,
+                        "qty": int(lot["qty"]),
+                        "entry_date": str(lot["entry_date"])[:10],
+                        "exit_date": str(day)[:10],
+                        "exit_kind": "stop",
+                    }
+                )
+                journal_rows.append(
+                    {
+                        "timestamp_utc": datetime(day.year, day.month, day.day, 14, 30, tzinfo=timezone.utc).isoformat(),
+                        "submitted_at": datetime(day.year, day.month, day.day, 14, 30, tzinfo=timezone.utc).isoformat(),
+                        "filled_at": datetime(day.year, day.month, day.day, 14, 30, tzinfo=timezone.utc).isoformat(),
+                        "action": "exit",
+                        "symbol": sym,
+                        "side": "sell",
+                        "qty": int(lot["qty"]),
+                        "filled_qty": int(lot["qty"]),
+                        "filled_avg_price": fill_px,
+                        "broker_status": "filled",
+                        "timeframe": "1d",
+                        "slice_label": lot["slice_combination"],
+                        "slice_combination": lot["slice_combination"],
+                    }
+                )
+                del live_open_lots[sym]
+                stop_states.pop(sym, None)
+                continue
+
+            st_state.extreme_price = max(float(st_state.extreme_price), float(m_now.high_adj), float(m_now.close_adj))
+            peak_r = st_state.unrealized_r_multiple(st_state.extreme_price)
+            if peak_r is not None and peak_r >= engine_cfg.breakeven_trigger_r:
+                chandelier = float(st_state.extreme_price) - engine_cfg.trail_atr_multiple * float(lot["entry_atr"])
+                new_stop = max(float(st_state.current_stop_price), float(st_state.entry_price), chandelier)
+                if new_stop > float(st_state.current_stop_price):
+                    st_state.current_stop_price = new_stop
+                    st_state.stage = "trailing" if chandelier > float(st_state.entry_price) else "breakeven"
+
+        stops_mod.save_stop_states(stop_states)
+        _flush_journal()
+
+        # Step 2: Update warehouse through completed `t-1` (`sig_day`) and run `scan_strategy_signals`
+        for sym, df in engine_frames.items():
+            part = wh_dir / f"symbol={sym}" / "timeframe=1d"
+            part.mkdir(parents=True, exist_ok=True)
+            bar_dates = pd.to_datetime(df["bar_ts_utc"], utc=True).dt.normalize()
+            trunc = df.loc[bar_dates <= sig_day].copy()
+            pq_file = part / "data.parquet"
+            if trunc.empty:
+                pq_file.unlink(missing_ok=True)
+            else:
+                trunc.to_parquet(pq_file, index=False)
+
+        mtm_equity = live_cash + sum(
+            float(lot["qty"]) * (
+                float(snap_today.metrics[s].close_adj)
+                if s in snap_today.metrics
+                else float(lot["last_known_close"])
+            )
+            for s, lot in live_open_lots.items()
+        )
+        day_limits = rl.RiskLimits(
+            max_notional_per_position=mtm_equity * engine_cfg.max_position_weight,
+            max_open_positions=engine_cfg.max_open_positions,
+            max_positions_per_risk_group=engine_cfg.max_positions_per_cluster,
+            max_positions_per_sector=engine_cfg.max_positions_per_sector,
+            account_equity_for_sizing=mtm_equity,
+            risk_fraction_per_trade=engine_cfg.risk_fraction_per_trade,
+            max_aggregate_open_risk_pct=engine_cfg.max_aggregate_open_risk_pct,
+        )
+        fill_ref_utc = datetime(day.year, day.month, day.day, 15, 0, tzinfo=timezone.utc)
+        live_sigs = scan_strategy_signals(
+            LOCKED_DEPLOYMENT_STRATEGY,
+            limits=day_limits,
+            dry_run=False,
+            reference_utc=fill_ref_utc,
+            enforce_bar_freshness=True,
+            params=params,
+        )
+
+        stale_warnings_seen += sum(
+            1 for s in live_sigs
+            if s.get("kind") == "state_unavailable" and "stale_held_symbol_bar" in str(s.get("reason", ""))
+        )
+
+        # Step 3a: Execute near-close exits emitted by `scan_strategy_signals`
+        stop_states = stops_mod.load_stop_states()
+        for sig in live_sigs:
+            if sig.get("kind") != "exit_intent" or sig.get("action") != "exit":
+                continue
+            sym = str(sig["symbol"]).upper()
+            lot = live_open_lots.get(sym)
+            if lot is None:
+                continue
+            is_stale_liq = "stale_or_delisted_symbol" in str(sig.get("reason", ""))
+            if sym in snap_today.metrics and not is_stale_liq:
+                raw_px = float(snap_today.metrics[sym].close_adj)
+            elif is_stale_liq:
+                raw_px = float(lot["last_known_close"])
+            else:
+                continue
+            fill_px = raw_px * (1.0 - _leg_cost(sym))
+            live_cash += float(lot["qty"]) * fill_px
+            live_trades.append(
+                {
+                    "symbol": sym,
+                    "qty": int(lot["qty"]),
+                    "entry_date": str(lot["entry_date"])[:10],
+                    "exit_date": str(day)[:10],
+                    "exit_kind": "stale" if is_stale_liq else "strategy",
+                }
+            )
+            journal_rows.append(
+                {
+                    "timestamp_utc": fill_ref_utc.isoformat(),
+                    "submitted_at": fill_ref_utc.isoformat(),
+                    "filled_at": fill_ref_utc.isoformat(),
+                    "action": "exit",
+                    "symbol": sym,
+                    "side": "sell",
+                    "qty": int(lot["qty"]),
+                    "filled_qty": int(lot["qty"]),
+                    "filled_avg_price": fill_px,
+                    "broker_status": "filled",
+                    "timeframe": "1d",
+                    "slice_label": lot["slice_combination"],
+                    "slice_combination": lot["slice_combination"],
+                }
+            )
+            del live_open_lots[sym]
+            stop_states.pop(sym, None)
+
+        # Step 3b: Execute tradable near-close entries behind `paper_trade.py` drift/premium guards
+        for sig in live_sigs:
+            if sig.get("kind") != "entry_signal" or not sig.get("tradable"):
+                continue
+            sym = str(sig["symbol"]).upper()
+            if len(live_open_lots) >= engine_cfg.max_open_positions or sym in live_open_lots:
+                continue
+            m_now = snap_today.metrics.get(sym)
+            if m_now is None:
+                continue
+            ref_px = float(m_now.close_adj)
+            sig_close = float(sig["close_adj"])
+            sig_atr = float(sig["sizing_atr"])
+            if ref_px <= 0 or not math.isfinite(ref_px):
+                continue
+
+            if sig_atr > 0 and sig_close > 0:
+                adv_bps = min(
+                    (sig_atr / sig_close) * 10_000.0 * engine_cfg.delayed_adverse_atr_mult,
+                    engine_cfg.delayed_adverse_cap_bps,
+                )
+                if ((sig_close - ref_px) / sig_close) * 10_000.0 > adv_bps:
+                    continue
+                prem_bps = min(
+                    (sig_atr / sig_close) * 10_000.0 * engine_cfg.delayed_entry_premium_atr_mult,
+                    engine_cfg.delayed_entry_premium_cap_bps,
+                )
+                if ref_px > sig_close * (1.0 + prem_bps / 10_000.0):
+                    continue
+
+            fill_px = ref_px * (1.0 + _leg_cost(sym))
+            qty = int(sig["suggested_qty"])
+            if float(qty) * fill_px > live_cash:
+                qty = int(math.floor(live_cash / fill_px))
+            if qty <= 0:
+                continue
+
+            live_cash -= float(qty) * fill_px
+            r_per_share = float(sig["stop_atr_mult"]) * sig_atr
+            live_open_lots[sym] = {
+                "symbol": sym,
+                "qty": qty,
+                "entry_date": day,
+                "entry_price": fill_px,
+                "entry_atr": sig_atr,
+                "last_known_close": ref_px,
+                "slice_combination": str(sig["slice_combination"]),
+            }
+            stop_states[sym] = stops_mod.StopState(
+                symbol=sym,
+                side="long",
+                qty=qty,
+                entry_price=fill_px,
+                initial_stop_price=fill_px - r_per_share,
+                current_stop_price=fill_px - r_per_share,
+                r_per_share=r_per_share,
+                stage="initial",
+                extreme_price=fill_px,
+            )
+            journal_rows.append(
+                {
+                    "timestamp_utc": fill_ref_utc.isoformat(),
+                    "submitted_at": fill_ref_utc.isoformat(),
+                    "filled_at": fill_ref_utc.isoformat(),
+                    "action": "entry",
+                    "symbol": sym,
+                    "side": "buy",
+                    "qty": qty,
+                    "filled_qty": qty,
+                    "filled_avg_price": fill_px,
+                    "broker_status": "filled",
+                    "timeframe": "1d",
+                    "entry_bar_ts": str(sig["bar_ts_utc"]),
+                    "exit_horizon": int(sig["exit_horizon"]),
+                    "stop_atr_mult": float(sig["stop_atr_mult"]),
+                    "slice_label": str(sig["slice_combination"]),
+                    "slice_combination": str(sig["slice_combination"]),
+                }
+            )
+
+        stops_mod.save_stop_states(stop_states)
+        _flush_journal()
+
+    errs: List[str] = []
+    if len(live_trades) != len(bt_res.trades):
+        errs.append(f"stateful_trade_count_mismatch:live={len(live_trades)}!=bt={len(bt_res.trades)}")
+    else:
+        for t_idx, (lv_t, bt_t) in enumerate(zip(live_trades, bt_res.trades)):
+            bt_kind = (
+                "stop"
+                if bt_t.exit_reason.startswith("protective_stop")
+                else ("stale" if bt_t.exit_reason == "stale_or_delisted_symbol" else "strategy")
+            )
+            if (
+                lv_t["symbol"] != bt_t.symbol
+                or lv_t["entry_date"] != bt_t.entry_date
+                or lv_t["exit_date"] != bt_t.exit_date
+                or lv_t["exit_kind"] != bt_kind
+                or abs(int(lv_t["qty"]) - int(bt_t.qty)) > 1
+            ):
+                errs.append(
+                    f"stateful_trade_mismatch[{t_idx}]:live={lv_t}!=bt="
+                    f"{{'symbol':{bt_t.symbol!r},'qty':{bt_t.qty},'entry_date':{bt_t.entry_date!r},"
+                    f"'exit_date':{bt_t.exit_date!r},'exit_kind':{bt_kind!r}}}"
+                )
+
+    if not bt_res.equity_curve.empty:
+        bt_final_open = int(bt_res.equity_curve["open_count"].iloc[-1])
+        if len(live_open_lots) != bt_final_open:
+            errs.append(f"stateful_open_count_mismatch:live={len(live_open_lots)}!=bt={bt_final_open}")
+        final_snap = snapshot_from_panel(engine_panel, pd.Timestamp(sim_dates[-1]).normalize(), vix_series=vix_df)
+        live_final_eq = live_cash + sum(
+            float(lot["qty"]) * (
+                float(final_snap.metrics[s].close_adj)
+                if s in final_snap.metrics
+                else float(lot["last_known_close"])
+            )
+            for s, lot in live_open_lots.items()
+        )
+        bt_final_eq = float(bt_res.equity_curve["equity"].iloc[-1])
+        if abs(live_final_eq - bt_final_eq) / engine_cfg.initial_equity > 0.001:
+            errs.append(f"stateful_final_equity_mismatch:live={live_final_eq:.2f}!=bt={bt_final_eq:.2f}")
+
+    return errs, len(sim_dates) - 1, stale_warnings_seen
 
 
 def run_parity_verification(
@@ -410,6 +803,40 @@ def run_parity_verification(
 
             if compared_days > 0 and not [m for m in mismatches if m.startswith("day=")]:
                 checks_passed.append(f"chronological_signal_and_sizing_parity({compared_days}_sessions)")
+
+            # Check C: Stateful multi-session sequential engine parity vs `run_portfolio_backtest(live_delayed)`
+            target_active = max(int(replay_sessions) * 2, 16)
+            spy_all_idx = spy_panel.index
+            window_len = min(len(spy_all_idx), 205 + target_active + 1)
+            start_cut = pd.Timestamp(spy_all_idx[-window_len]).normalize()
+            stateful_frames = {}
+            for sym, df in frames.items():
+                bar_dates = pd.to_datetime(df["bar_ts_utc"], utc=True).dt.normalize()
+                sliced = df.loc[bar_dates >= start_cut].copy()
+                if not sliced.empty:
+                    stateful_frames[sym] = sliced
+
+            stateful_errs, stateful_days, _ = _replay_stateful_live_vs_engine(
+                stateful_frames, wh_dir, vix_for_replay, params
+            )
+            if stateful_errs:
+                mismatches.extend(stateful_errs)
+            elif stateful_days > 0:
+                checks_passed.append(f"stateful_sequential_engine_parity({stateful_days}_sessions)")
+
+            # Check D: Held stale/delisted symbol liquidation parity (`missing_bar_liquidation_grace=3`)
+            delist_total = 235 if int(replay_sessions) < 20 else 250
+            delist_frames = build_synthetic_parity_frames(total_sessions=delist_total)
+            delist_frames["XLK"] = delist_frames["XLK"].iloc[:225].copy()
+            delist_errs, delist_days, stale_warns = _replay_stateful_live_vs_engine(
+                delist_frames, wh_dir, pd.DataFrame(), params
+            )
+            if delist_errs:
+                mismatches.extend([f"delist_parity:{e}" for e in delist_errs])
+            elif delist_days > 0:
+                checks_passed.append(
+                    f"stale_held_symbol_liquidation_parity({delist_days}_sessions,warnings={stale_warns})"
+                )
 
         finally:
             wh.WAREHOUSE_DIR = orig_wh_dir

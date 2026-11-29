@@ -328,6 +328,12 @@ def filter_completed_daily_bars(
 
         nyse = mcal.get_calendar("NYSE")
         sched = nyse.schedule(start_date=min_date, end_date=max_date)
+        if sched.empty:
+            print(
+                f"ERROR: NYSE market calendar returned empty schedule for {min_date}..{max_date}; "
+                "failing closed in filter_completed_daily_bars to prevent partial-bar contamination."
+            )
+            return df.iloc[0:0].copy()
         close_by_date = {
             idx.date(): pd.Timestamp(close_val).tz_convert("UTC") + pd.Timedelta(minutes=settlement_minutes)
             for idx, close_val in sched["market_close"].items()
@@ -341,11 +347,12 @@ def filter_completed_daily_bars(
             )
         )
         return df.loc[settled_mask.fillna(False)].reset_index(drop=True)
-    except Exception:
-        ny_close = bar_ts.dt.floor("D").dt.tz_convert(None).dt.tz_localize("America/New_York") + pd.Timedelta(
-            hours=16, minutes=settlement_minutes
+    except Exception as exc:  # noqa: BLE001
+        print(
+            f"ERROR: NYSE market calendar unavailable in filter_completed_daily_bars ({exc}); "
+            "failing closed to prevent partial-bar contamination."
         )
-        return df.loc[ny_close.dt.tz_convert("UTC") <= ref_ts].reset_index(drop=True)
+        return df.iloc[0:0].copy()
 
 
 def _build_yfinance_canonical(df: pd.DataFrame, symbol: str, timeframe_str: str) -> pd.DataFrame:

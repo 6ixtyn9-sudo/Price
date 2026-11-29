@@ -330,3 +330,199 @@ def test_snapshot_reads_vix_close_adj_and_parity_handles_ny_midnight_and_early_c
     assert snap.vix_close == pytest.approx(35.0)
     assert snap.vix_sma is not None and snap.vix_sma > 20.0
 
+
+def test_calendar_unavailability_fails_closed_and_freshness_flag_is_explicit(tmp_path, monkeypatch):
+    import pandas_market_calendars as mcal
+    import price.data_sources as ds
+    import price.external_data as ext
+    import price.risk_limits as rl
+    import price.strategies as st
+    import price.trading as tr
+    import price.warehouse as wh
+    from verify_live_parity import build_synthetic_parity_frames
+
+    # Pre-build fixture frames before monkeypatching NYSE calendar to fail
+    frames = build_synthetic_parity_frames(total_sessions=240)
+
+    # 1. filter_completed_daily_bars must fail closed (empty frame) if NYSE calendar errors
+    df = pd.DataFrame(
+        {
+            "symbol": ["SPY"],
+            "timeframe": ["1d"],
+            "bar_ts_utc": pd.to_datetime(["2026-11-24T00:00:00Z"]),
+            "close_adj": [600.0],
+        }
+    )
+    monkeypatch.setattr(mcal, "get_calendar", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("calendar_broken")))
+    dropped = ds.filter_completed_daily_bars(df, reference_utc=datetime(2026, 11, 25, 21, 30, tzinfo=timezone.utc))
+    assert dropped.empty
+
+    # 2. is_daily_bar_fresh must fail closed `(False, None)` when calendar is unavailable
+    fresh, expected = st.is_daily_bar_fresh(
+        pd.Timestamp("2026-11-24T00:00:00Z"),
+        reference_utc=datetime(2026, 11, 25, 21, 30, tzinfo=timezone.utc),
+    )
+    assert fresh is False
+    assert expected is None
+
+    # 3. scan_strategy_signals fails closed on calendar failure when enforce_bar_freshness=True,
+    #    and respects enforce_bar_freshness=False even if reference_utc is passed (explicit flag semantics).
+    wh_dir = tmp_path / "wh"
+    wh_dir.mkdir()
+    monkeypatch.setattr(wh, "WAREHOUSE_DIR", wh_dir)
+    monkeypatch.setattr(rl, "HALT_FLAG_PATH", tmp_path / "NO_HALT.flag")
+    monkeypatch.setattr(tr, "TRADE_JOURNAL_PATH", tmp_path / "trade_journal.csv")
+    monkeypatch.setattr(ext, "fetch_vix_daily", lambda *a, **kw: pd.DataFrame())
+
+    for sym, frame in frames.items():
+        part = wh_dir / f"symbol={sym}" / "timeframe=1d"
+        part.mkdir(parents=True, exist_ok=True)
+        frame.to_parquet(part / "data.parquet", index=False)
+
+    monkeypatch.setattr(st, "get_open_positions", lambda: pd.DataFrame())
+    monkeypatch.setattr(tr, "get_open_positions", lambda: pd.DataFrame())
+    monkeypatch.setattr(st, "get_open_orders", lambda: pd.DataFrame())
+    monkeypatch.setattr(st, "reconcile_stops", lambda *a, **kw: [])
+
+    closed_sigs = st.scan_strategy_signals(
+        "etf_momentum",
+        reference_utc=datetime(2026, 11, 25, 20, 40, tzinfo=timezone.utc),
+        enforce_bar_freshness=True,
+    )
+    assert any(
+        s["kind"] == "state_unavailable" and "calendar_unavailable" in s["reason"]
+        for s in closed_sigs
+    )
+    assert not any(s["kind"] == "entry_signal" for s in closed_sigs)
+
+    explicit_off_sigs = st.scan_strategy_signals(
+        "etf_momentum",
+        reference_utc=datetime(2026, 11, 25, 20, 40, tzinfo=timezone.utc),
+        enforce_bar_freshness=False,
+    )
+    assert not any(
+        s["kind"] == "state_unavailable" and "calendar_unavailable" in s["reason"]
+        for s in explicit_off_sigs
+    )
+
+
+def test_live_scanner_warns_and_liquidates_stale_held_lot_after_grace(tmp_path, monkeypatch):
+    import price.external_data as ext
+    import price.risk_limits as rl
+    import price.stops as stops_mod
+    import price.strategies as st
+    import price.trading as tr
+    import price.warehouse as wh
+    from verify_live_parity import build_synthetic_parity_frames
+
+    wh_dir = tmp_path / "wh"
+    wh_dir.mkdir()
+    monkeypatch.setattr(wh, "WAREHOUSE_DIR", wh_dir)
+    monkeypatch.setattr(rl, "HALT_FLAG_PATH", tmp_path / "NO_HALT.flag")
+    monkeypatch.setattr(tr, "TRADE_JOURNAL_PATH", tmp_path / "trade_journal.csv")
+    monkeypatch.setattr(stops_mod, "STOP_STATE_PATH", tmp_path / "stop_state.json")
+    monkeypatch.setattr(ext, "fetch_vix_daily", lambda *a, **kw: pd.DataFrame())
+    monkeypatch.setattr(st, "reconcile_stops", lambda *a, **kw: [])
+    monkeypatch.setattr(st, "get_open_orders", lambda: pd.DataFrame())
+
+    frames = build_synthetic_parity_frames(total_sessions=245)
+    # Truncate XLK by 2 sessions first -> must emit state_unavailable warning, NOT exit yet
+    for sym, frame in frames.items():
+        part = wh_dir / f"symbol={sym}" / "timeframe=1d"
+        part.mkdir(parents=True, exist_ok=True)
+        sub = frame.iloc[:-2].copy() if sym == "XLK" else frame
+        sub.to_parquet(part / "data.parquet", index=False)
+
+    entry_bar = pd.Timestamp(frames["SPY"]["bar_ts_utc"].iloc[-8]).isoformat()
+    pd.DataFrame(
+        [
+            {
+                "timestamp_utc": entry_bar,
+                "submitted_at": entry_bar,
+                "action": "entry",
+                "symbol": "XLK",
+                "side": "buy",
+                "qty": 25,
+                "filled_qty": 25,
+                "filled_avg_price": 100.0,
+                "broker_status": "filled",
+                "timeframe": "1d",
+                "entry_bar_ts": entry_bar,
+                "slice_label": "strategy=etf_momentum + sleeve=trend + cluster=tech",
+                "slice_combination": "strategy=etf_momentum + sleeve=trend + cluster=tech",
+            }
+        ]
+    ).to_csv(tr.TRADE_JOURNAL_PATH, index=False)
+
+    pos_df = pd.DataFrame(
+        [{"symbol": "XLK", "qty": 25.0, "side": "long", "avg_entry_price": 100.0, "current_price": 102.0, "market_value": 2550.0}]
+    )
+    monkeypatch.setattr(st, "get_open_positions", lambda: pos_df)
+    monkeypatch.setattr(tr, "get_open_positions", lambda: pos_df)
+
+    warn_sigs = st.scan_strategy_signals("etf_momentum", dry_run=False)
+    assert any(
+        s["kind"] == "state_unavailable" and s["symbol"] == "XLK" and "stale_held_symbol_bar(2d)" in s["reason"]
+        for s in warn_sigs
+    )
+    assert not any(
+        s["kind"] == "exit_intent" and s.get("symbol") == "XLK" and "stale_or_delisted_symbol" in str(s.get("reason", ""))
+        for s in warn_sigs
+    )
+
+    # Truncate XLK by 3 sessions (>= missing_bar_liquidation_grace) -> must emit strategy_exit liquidation!
+    xlk_part = wh_dir / "symbol=XLK" / "timeframe=1d" / "data.parquet"
+    frames["XLK"].iloc[:-3].copy().to_parquet(xlk_part, index=False)
+    liq_sigs = st.scan_strategy_signals("etf_momentum", dry_run=False)
+    assert any(
+        s["kind"] == "exit_intent"
+        and s.get("symbol") == "XLK"
+        and s.get("action") == "exit"
+        and "stale_or_delisted_symbol(3d)" in str(s.get("reason", ""))
+        for s in liq_sigs
+    )
+
+
+def test_correlation_clustered_effective_trials_registry_and_fill_haircut():
+    from price.backtest import BacktestConfig, evaluate_strategy_suite, run_portfolio_backtest
+    from price.validation import (
+        correlated_null_sharpe_dispersion,
+        effective_trials_from_correlations,
+        load_registered_trial_count,
+        load_trial_registry,
+    )
+    from verify_live_parity import build_synthetic_parity_frames
+
+    reg = load_trial_registry()
+    assert reg.get("locked_deployment_candidate") == "etf_momentum"
+    assert load_registered_trial_count() >= 10
+
+    # Equicorrelation participation ratio check: N=10, rho=0.6 -> 10 / (1 + 9 * 0.36) == 2.3585
+    corr_sixty = np.full((3, 3), 0.6)
+    np.fill_diagonal(corr_sixty, 1.0)
+    n_eff = effective_trials_from_correlations(corr_sixty, n_trials=10)
+    assert n_eff == pytest.approx(10.0 / (1.0 + 9.0 * 0.36), rel=1e-4)
+
+    # Anti-correlated strategies must NOT shrink effective trials below independent count
+    corr_neg = np.array([[1.0, -0.8], [-0.8, 1.0]])
+    assert effective_trials_from_correlations(corr_neg, n_trials=2) == pytest.approx(2.0)
+
+    null_disp = correlated_null_sharpe_dispersion(922, mean_correlation=0.6)
+    assert null_disp == pytest.approx(np.sqrt(0.4 / 922.0), rel=1e-6)
+
+    frames = build_synthetic_parity_frames(total_sessions=255)
+    suite = evaluate_strategy_suite(raw_frames=frames)
+    etf_res = suite["live_delayed"]["etf_momentum"]
+    assert etf_res.registered_trials_used is not None and etf_res.registered_trials_used >= 10
+    assert etf_res.effective_trials_used is not None and 1.0 <= etf_res.effective_trials_used <= etf_res.registered_trials_used
+    assert etf_res.fill_haircut_oos_sharpe is not None
+
+    # Zero fill probability blocks all delayed limit entries cleanly
+    zero_fill = run_portfolio_backtest(
+        "etf_momentum",
+        frames,
+        config=BacktestConfig(execution_timing="live_delayed", delayed_fill_probability=0.0),
+    )
+    assert len(zero_fill.trades) == 0
+
+
