@@ -2,9 +2,11 @@ name: Live Capture Equities
 
 on:
   schedule:
-    # Covers NYSE 15:40 ET near-close across both EDT (19:40 UTC) and EST (20:40 UTC),
-    # plus 12:40 ET early-close sessions / midday stop-ratchet passes (16:40 & 17:40 UTC).
+    # Primary (:40) + fallback (:50) slots across NYSE 15:40/15:50 ET near-close
+    # in both EDT (19:40/19:50 UTC) and EST (20:40/20:50 UTC), plus 12:40/12:50 ET
+    # early-close sessions and midday stop-ratchet passes (16:40/16:50 & 17:40/17:50 UTC).
     - cron: "40 16,17,19,20 * * 1-5"
+    - cron: "50 16,17,19,20 * * 1-5"
   workflow_dispatch:
     inputs:
       strategy:
@@ -39,7 +41,7 @@ env:
 jobs:
   live-capture:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 25
     permissions:
       contents: write
 
@@ -184,7 +186,8 @@ jobs:
           for attempt in 1 2 3; do
             git pull --rebase --autostash origin "${GITHUB_REF_NAME:-main}" && git push --force-with-lease && break
             if [ "$attempt" = 3 ]; then
-              echo "::error::git push failed after 3 attempts"
+              echo "::error::git push failed after 3 attempts; broker state updated but operational commit was not pushed"
+              echo "### ERROR: Operational state git push failed after 3 attempts" >> "$GITHUB_STEP_SUMMARY"
               exit 1
             fi
             sleep $((attempt * 5))
