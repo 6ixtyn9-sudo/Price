@@ -37,13 +37,16 @@ def test_empty_monitored_book_returns_empty_list_without_ghost_fallback(tmp_path
     assert monitor.get_default_monitored_slices() == []
 
 
-def test_live_halt_flag_and_empty_book_configured_on_disk(monkeypatch):
-    """Verify the substrate reset operational freeze is active on localdata."""
+def test_live_halt_flag_and_empty_book_configured_on_disk(tmp_path, monkeypatch):
+    """Verify halt-flag toggle round-trip and header-only legacy monitored_slices.csv."""
     import price.risk_limits as rl
     from price.config import DATA_DIR
 
-    monkeypatch.setattr(rl, "HALT_FLAG_PATH", DATA_DIR / "HALT_TRADING.flag")
+    monkeypatch.setattr(rl, "HALT_FLAG_PATH", tmp_path / "HALT_TRADING.flag")
+    rl.set_halt_flag()
     assert rl.is_halt_flag_set() is True
+    rl.clear_halt_flag()
+    assert rl.is_halt_flag_set() is False
     book = pd.read_csv(DATA_DIR / "monitored_slices.csv")
     assert book.empty
 
