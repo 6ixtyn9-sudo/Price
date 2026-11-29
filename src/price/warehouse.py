@@ -315,7 +315,7 @@ def load_from_warehouse(symbol: str, timeframe: str) -> pd.DataFrame:
     if not files:
         return pd.DataFrame()
         
-    dfs = [pd.read_parquet(f) for f in files]
+    dfs = [pd.read_parquet(f, use_threads=False) for f in files]
     df = pd.concat(dfs).sort_values("bar_ts_utc").reset_index(drop=True)
     df['bar_ts_utc'] = pd.to_datetime(df['bar_ts_utc']).dt.tz_convert('UTC')
     return df
