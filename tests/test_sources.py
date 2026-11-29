@@ -134,8 +134,11 @@ def test_resolve_universal_source_uses_yfinance_for_equity_daily(monkeypatch):
     assert ds.resolve_universal_source("KLAC", "1d") == "yfinance"
     assert ds.resolve_universal_source("XOP", "1h") == "yfinance"
     assert ds.resolve_universal_source("XOP", "15m") == "alpaca"
-    assert ds.resolve_universal_source("BTC/USD", "1d") == "yfinance_crypto"
-    assert ds.resolve_universal_source("FUT/ES", "1d") == "yfinance_futures"
+    import pytest
+    with pytest.raises(ValueError, match="Non-equity"):
+        ds.resolve_universal_source("BTC/USD", "1d")
+    with pytest.raises(ValueError, match="Non-equity"):
+        ds.resolve_universal_source("FUT/ES", "1d")
 
 
 def test_resolve_universal_source_yfinance_works_without_tiingo_key(monkeypatch):

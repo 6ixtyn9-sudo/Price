@@ -7333,6 +7333,22 @@ occupying 24 of the 47 previously un-gated slices.
      beat buy-and-hold `72.0%` of the time (`+23 bps` mean excess vs `+9 bps` /
      `58.5%` for isolated stock dip-buys and `-8 bps` for stock breakouts).
 
+### 2026-11-29 — Full substrate gut: equity-only core, combinatorial discovery retired, live entries frozen
+
+Following realized P&L attribution (`-$1,834.13` across `311` round-trips; Alpaca equity `$97,943.67`, `-2.06%`) and deduplicated live shadow forward-return decay (`1h long` `-9.3 bps` at `5b` / `-79.5 bps` at `20b`; `1d long` `-33.2 bps` at `5b`), `Price` was gutted down to its clean US-equity core substrate (`full_gut`, `halt_entries_keep_stops`, `substrate_only_first`):
+
+- **Deleted modules (`src/price/`):** `discovery.py`, `ml_discovery.py`, `futures_metadata.py`, `market_profiles.py`, `research_leverage.py`. Look-ahead-free expanding quantile binning (`bin_features_rolling`, `apply_state_bins`) and cross-asset `merge_asof` alignment (`align_cross_asset_states`, `attach_cross_asset_states`) were consolidated into `src/price/features.py` for `monitor.py` and `position_manager.py`.
+- **Equity-only confinement:** Stripped ~930 lines of Binance/OKX/Bybit perpetual funding/OI and CFTC COT fetchers from `src/price/external_data.py` (retaining VIX, DXY, warehouse breadth, and FOMC/NFP/CPI/OPEX blackout calendar), removed `CRYPTO_SYMBOLS` and `FUTURES_SYMBOLS` catalogs from `src/price/config.py` (eliminating `CL`/`ZS`/`ES` equity-vs-futures symbol collisions), restricted `data_sources.py`, `universe.py`, and `capture_bars.py` to US equities/ETFs, and tightened `lane_guard.py` to fail closed on any non-equity lane or `/` symbol.
+- **Deleted 17 research/multi-lane scripts & 17 obsolete test suites:** Removed `discover_slices.py`, `validate_slices.py`, `ml_to_slices.py`, `research_{crypto,futures,lifecycle,refresh,merge,shard,observations,freshness,regime_coverage}.py`, `survey_assets.py`, `canary_empty_book.py`, `sync_monitored_{crypto,futures}.py`, and `commit_research_book.sh`. Kept `scripts/sync_monitored.py` as a safe no-op guard so `.github/workflows/live_capture_equities.yml` continues running cleanly before workflow patches are applied.
+- **Live entry freeze with open-position stop continuity:**
+  - Tracked `localdata/HALT_TRADING.flag` in git (`.gitignore` `!localdata/HALT_TRADING.flag`) so both local runs and ephemeral GitHub Actions runners block all new entries immediately.
+  - Cleared `localdata/monitored_slices.csv` and `localdata/monitored_edge_metrics.csv` to headers only, and removed `DEFAULT_MONITORED_SLICES` / `_load_clean_survivor_monitored_slices()` from `src/price/monitor.py` so an empty book fails closed (`[]`) without resurrecting ghost fallback slices.
+  - Open broker position `SPG` (`10` sh @ `$228.08`, `stage=trailing`, GTC stop `$233.20`) continues receiving `1d`/`15m` bars via `augment_with_open_equity_positions` and remains under `reconcile_stops` / `check_exits` management until closed.
+- **Operator post-merge housekeeping (optional, outside GitHub App `workflows` scope & patchset cap):**
+  1. Remove the remaining 8 archived `>=25 MB` CSVs in `localdata/research/` (`~327 MB` total): `git rm -rf localdata/research && git commit -m "chore: remove archived research CSVs"`
+  2. Apply `workflow-patches/live_capture_equities.yml.txt` to `.github/workflows/live_capture_equities.yml` and disable/delete `.github/workflows/{research_refresh_equities,research_refresh_crypto,research_refresh_futures,live_capture_crypto,live_capture_futures}.yml`.
+
+
 
 
 
