@@ -313,6 +313,51 @@ def is_nyse_rth_open(now_utc: Optional[datetime] = None) -> bool:
         return (9, 30) <= (ny.hour, ny.minute) < (16, 0)
 
 
+def is_nyse_near_close(now_utc: Optional[datetime] = None, window_minutes: int = 25) -> bool:
+    """Return True iff `now_utc` falls inside the final `window_minutes` before NYSE session close.
+
+    Handles EDT/EST transitions, market holidays, and 13:00 ET early-close days
+    automatically via `pandas_market_calendars`.
+    """
+    global _NYSE_CALENDAR
+    if window_minutes <= 0:
+        return is_nyse_rth_open(now_utc)
+    ts = now_utc if now_utc is not None else datetime.now(timezone.utc)
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    else:
+        ts = ts.astimezone(timezone.utc)
+
+    try:
+        import pandas_market_calendars as mcal
+
+        if _NYSE_CALENDAR is None:
+            _NYSE_CALENDAR = mcal.get_calendar("NYSE")
+        start_d = (ts - timedelta(days=1)).date()
+        end_d = (ts + timedelta(days=1)).date()
+        sched = _NYSE_CALENDAR.schedule(start_date=start_d, end_date=end_d)
+        if sched.empty:
+            return False
+        for _, row in sched.iterrows():
+            m_open = row["market_open"]
+            m_close = row["market_close"]
+            m_open = m_open.tz_localize("UTC") if m_open.tzinfo is None else m_open.tz_convert("UTC")
+            m_close = m_close.tz_localize("UTC") if m_close.tzinfo is None else m_close.tz_convert("UTC")
+            win_start = max(m_open, m_close - timedelta(minutes=int(window_minutes)))
+            if win_start <= ts < m_close:
+                return True
+        return False
+    except Exception:  # noqa: BLE001
+        from zoneinfo import ZoneInfo
+
+        ny = ts.astimezone(ZoneInfo("America/New_York"))
+        if ny.weekday() >= 5:
+            return False
+        close_mins = 16 * 60
+        cur_mins = ny.hour * 60 + ny.minute
+        return max(9 * 60 + 30, close_mins - int(window_minutes)) <= cur_mins < close_mins
+
+
 def _handle_signals(
     signals: List[dict],
     dry_run: bool = False,
@@ -321,6 +366,7 @@ def _handle_signals(
     adverse_atr_mult: float = 0.0,
     entry_premium_atr_mult: float = 0.0,
     enforce_equity_rth: bool = False,
+    near_close_minutes: int = 0,
     now_utc: Optional[datetime] = None,
 ) -> Dict[str, int]:
     """For each signal in the list, either submit a real order, log a
@@ -338,6 +384,11 @@ def _handle_signals(
     submitted_symbols_this_run: set[str] = set()
     closed_symbols_this_run: set[str] = set()
     equity_rth_open = is_nyse_rth_open(now_utc) if enforce_equity_rth else True
+    near_close_open = (
+        is_nyse_near_close(now_utc, near_close_minutes)
+        if (enforce_equity_rth and near_close_minutes > 0)
+        else equity_rth_open
+    )
 
     for sig in signals:
         kind = sig.get("kind")
@@ -393,6 +444,25 @@ def _handle_signals(
                     "action": "block",
                     "reason": "market_closed_rth",
                     "blocked_reasons": "NYSE regular trading hours closed; deferring equity entry until RTH open",
+                    **_strip_known_keys(sig, ["action"]),
+                })
+                continue
+
+            if (
+                enforce_equity_rth
+                and near_close_minutes > 0
+                and not dry_run
+                and is_equity(str(symbol))
+                and not near_close_open
+            ):
+                counts["entry_blocked"] += 1
+                _append_audit({
+                    "action": "block",
+                    "reason": "outside_near_close_window",
+                    "blocked_reasons": (
+                        f"outside final {near_close_minutes}m NYSE near-close execution window; "
+                        "deferring daily entry to avoid intraday spread bleed"
+                    ),
                     **_strip_known_keys(sig, ["action"]),
                 })
                 continue
@@ -594,6 +664,27 @@ def _handle_signals(
                     })
                     continue
 
+                is_strategy_rebalance_exit = str(sig.get("reason", "")).startswith("strategy_exit")
+                if (
+                    enforce_equity_rth
+                    and near_close_minutes > 0
+                    and is_strategy_rebalance_exit
+                    and is_equity(str(symbol))
+                    and not near_close_open
+                ):
+                    closed_symbols_this_run.add(symbol)
+                    counts["exit_deferred"] += 1
+                    _append_audit({
+                        "action": "exit_deferred",
+                        "symbol": symbol,
+                        "reason": (
+                            f"outside_near_close_window: deferring daily strategy exit until final "
+                            f"{near_close_minutes}m before NYSE close ({sig.get('reason')})"
+                        ),
+                        **sig_for_audit,
+                    })
+                    continue
+
                 result = close_position(symbol)
                 closed_symbols_this_run.add(symbol)
                 counts["exit_submitted"] += 1
@@ -634,7 +725,19 @@ def resolve_blocked_timeframes(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Paper-trade the V4 monitored slices.")
+    parser = argparse.ArgumentParser(description="Paper-trade US equity strategies or monitored slices.")
+    parser.add_argument(
+        "--strategy",
+        choices=["monitored", "dual_sleeve", "hierarchical", "etf_momentum"],
+        default="monitored",
+        help="Signal engine to run: 'monitored' (CSV book) or one of the pre-specified daily strategies.",
+    )
+    parser.add_argument(
+        "--near-close-minutes",
+        type=int,
+        default=0,
+        help="When > 0, restrict equity entries and daily strategy rebalance exits to the final N minutes before NYSE close (e.g. 25).",
+    )
     parser.add_argument("--dry-run", action="store_true",
                         help="Compute signals and write the audit log, but do not call trading.submit_entry / close_position.")
     parser.add_argument("--allow-off-hours-equities", action="store_true",
@@ -890,8 +993,12 @@ def main() -> int:
         short_exempt_slices=frozenset(
             normalize_exempt_slice_key(s) for s in args.allow_short_slice if str(s).strip()
         ),
-        long_blocked_timeframes=resolve_blocked_timeframes(
-            args.block_long_timeframes, lane=lane, allow_15m_equities=args.allow_15m_equities
+        long_blocked_timeframes=(
+            resolve_blocked_timeframes("", lane=lane, allow_15m_equities=args.allow_15m_equities)
+            if args.strategy != "monitored"
+            else resolve_blocked_timeframes(
+                args.block_long_timeframes, lane=lane, allow_15m_equities=args.allow_15m_equities
+            )
         ),
         long_exempt_slices=frozenset(
             normalize_exempt_slice_key(s) for s in args.allow_long_slice if str(s).strip()
@@ -951,7 +1058,11 @@ def main() -> int:
     
     def _one_pass() -> Dict[str, int]:
         pass_started = time.monotonic()
-        book_size = _monitored_book_size()
+        if args.strategy == "monitored":
+            book_size = _monitored_book_size()
+        else:
+            from price.strategies import strategy_universe
+            book_size = len(strategy_universe(args.strategy))
         # Reconcile submission-time journal rows with Alpaca before reading
         # exposure, exit context, or risk state. This is read-only and never
         # places/cancels/replaces orders, but it prevents accepted/pending/
@@ -981,12 +1092,24 @@ def main() -> int:
             )
 
         try:
-            signals = scan_all_slices(
-                limits=limits, dry_run=args.dry_run, exit_policy=exit_policy,
-                cost_model=cost_model, regime_filter_enabled=args.regime_filter,
-                entry_sync_blocked=not reconciliation_health.get("ok", False),
-                reconciliation_health=reconciliation_health,
-            )
+            if args.strategy == "monitored":
+                signals = scan_all_slices(
+                    limits=limits, dry_run=args.dry_run, exit_policy=exit_policy,
+                    cost_model=cost_model, regime_filter_enabled=args.regime_filter,
+                    entry_sync_blocked=not reconciliation_health.get("ok", False),
+                    reconciliation_health=reconciliation_health,
+                )
+            else:
+                from price.strategies import scan_strategy_signals
+                signals = scan_strategy_signals(
+                    args.strategy,
+                    limits=limits,
+                    dry_run=args.dry_run,
+                    exit_policy=exit_policy,
+                    cost_model=cost_model,
+                    entry_sync_blocked=not reconciliation_health.get("ok", False),
+                    reconciliation_health=reconciliation_health,
+                )
             counts = _handle_signals(
                 signals,
                 dry_run=args.dry_run,
@@ -995,6 +1118,7 @@ def main() -> int:
                 adverse_atr_mult=args.adverse_atr_mult,
                 entry_premium_atr_mult=args.entry_premium_atr_mult,
                 enforce_equity_rth=not args.allow_off_hours_equities,
+                near_close_minutes=args.near_close_minutes,
             )
         except Exception as scan_exc:
             # Loud failure is the design — but a crashed pass must still
