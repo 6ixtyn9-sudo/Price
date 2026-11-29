@@ -202,6 +202,7 @@ class StrategyParameters:
     trend_exit_horizon: int = 20
     pullback_exit_horizon: int = 7
     hierarchical_exit_horizon: int = 8
+    missing_bar_liquidation_grace: int = 3
 
 
 @dataclass(frozen=True)
@@ -994,16 +995,55 @@ def is_daily_bar_fresh(
     latest_bar_ts: pd.Timestamp,
     reference_utc: Optional[datetime] = None,
 ) -> Tuple[bool, Optional[pd.Timestamp]]:
-    """Verify `latest_bar_ts` is at least as recent as the latest completed NYSE session."""
+    """Verify `latest_bar_ts` is at least as recent as the latest completed NYSE session.
+
+    Fails closed `(False, None)` if the NYSE market calendar cannot be loaded.
+    """
     expected = expected_latest_completed_session(reference_utc=reference_utc)
     if expected is None:
-        return True, None
+        return False, None
     bar_ts = pd.Timestamp(latest_bar_ts)
     if bar_ts.tzinfo is None:
         bar_ts = bar_ts.tz_localize("UTC")
     else:
         bar_ts = bar_ts.tz_convert("UTC")
     return bar_ts.date() >= expected.date(), expected
+
+
+def _recover_open_entry_dates(open_stop_states: Mapping[str, object]) -> Dict[str, pd.Timestamp]:
+    """Recover normalized UTC entry session dates for open symbols from journal/stops."""
+    entry_dates: Dict[str, pd.Timestamp] = {}
+    journal = load_trade_journal()
+    if journal is not None and not journal.empty and "action" in journal.columns and "symbol" in journal.columns:
+        entries = journal[journal["action"].astype(str) == "entry"].copy()
+        if not entries.empty:
+            status_series = (
+                entries["broker_status"]
+                if "broker_status" in entries.columns
+                else entries.get("status", pd.Series("", index=entries.index))
+            )
+            status = status_series.astype(str).str.lower()
+            entries = entries[status.isin({"filled", "partially_filled", "closed"})].copy()
+        if not entries.empty:
+            try:
+                claimed = claiming_entry_rows(journal, entries)
+            except Exception:  # noqa: BLE001
+                claimed = entries.groupby("symbol").tail(1)
+            for _, row in claimed.iterrows():
+                sym = str(row.get("symbol", "") or "").strip().upper()
+                raw_ts = row.get("entry_bar_ts") or row.get("timestamp_utc") or row.get("submitted_at")
+                parsed = pd.to_datetime(raw_ts, errors="coerce", utc=True)
+                if sym and pd.notna(parsed):
+                    entry_dates[sym] = pd.Timestamp(parsed).normalize()
+
+    for sym, st_state in (open_stop_states or {}).items():
+        sym_up = str(sym or "").strip().upper()
+        if sym_up and sym_up not in entry_dates:
+            opened_raw = getattr(st_state, "opened_at", None)
+            parsed = pd.to_datetime(opened_raw, errors="coerce", utc=True)
+            if pd.notna(parsed):
+                entry_dates[sym_up] = pd.Timestamp(parsed).normalize()
+    return entry_dates
 
 
 def _load_open_strategy_context() -> Tuple[Dict[str, str], Dict[str, str]]:
@@ -1173,12 +1213,15 @@ def scan_strategy_signals(
 
     open_stop_states = load_stop_states()
 
-    # 3. Load daily warehouse bars for strategy universe + any strategy-owned open positions
+    # 3. Load daily warehouse bars for strategy universe + any strategy-owned open positions.
+    #    Keep horizon-exiting symbols inside `strategy_owned_open` during `evaluate_strategy`
+    #    (matching `backtest.py` Phase C and preventing same-pass wash-rebuy of a just-exited lot),
+    #    while still netting all `emitted_exit_symbols` out of slot/risk caps in step 5.
     strategy_owned_open: Set[str] = set()
     for pos in open_positions_list:
         sym = str(pos.get("symbol", "")).strip().upper()
         lbl = open_slice_labels.get(sym, "")
-        if f"strategy={name}" in lbl and sym not in emitted_exit_symbols:
+        if f"strategy={name}" in lbl:
             strategy_owned_open.add(sym)
 
     symbols_needed = sorted(set(strategy_universe(name)) | strategy_owned_open | {BENCHMARK_SYMBOL})
@@ -1204,20 +1247,67 @@ def scan_strategy_signals(
         return signals
 
     latest_day = pd.Timestamp(spy_panel.index[-1])
-    if enforce_bar_freshness or reference_utc is not None:
+    if enforce_bar_freshness:
         fresh, expected_session = is_daily_bar_fresh(latest_day, reference_utc=now_ts)
-        if not fresh and expected_session is not None:
+        if not fresh:
+            stale_reason = (
+                "calendar_unavailable: unable_to_verify_nyse_completed_session"
+                if expected_session is None
+                else (
+                    f"stale_daily_bar: latest={latest_day.strftime('%Y-%m-%d')} "
+                    f"< expected={expected_session.strftime('%Y-%m-%d')}"
+                )
+            )
             signals.append({
                 "kind": "state_unavailable",
                 "symbol": BENCHMARK_SYMBOL,
                 "timeframe": "1d",
-                "reason": (
-                    f"stale_daily_bar: latest={latest_day.strftime('%Y-%m-%d')} "
-                    f"< expected={expected_session.strftime('%Y-%m-%d')}"
-                ),
+                "reason": stale_reason,
                 "timestamp_utc": now_ts.isoformat(),
             })
             return signals
+
+    # Per-symbol staleness / delisting parity check for held strategy-owned positions
+    if strategy_owned_open:
+        spy_session_dates = spy_panel.index.normalize()
+        open_entry_dates = _recover_open_entry_dates(open_stop_states)
+        for held_sym in sorted(list(strategy_owned_open)):
+            sym_panel = panel.get(held_sym)
+            valid_sym = (
+                sym_panel.loc[sym_panel["close_adj"].notna()]
+                if (sym_panel is not None and not sym_panel.empty and "close_adj" in sym_panel.columns)
+                else pd.DataFrame()
+            )
+            if not valid_sym.empty:
+                sym_last_day = pd.Timestamp(valid_sym.index[-1]).normalize()
+                missing_sessions = int((spy_session_dates > sym_last_day).sum())
+            else:
+                entry_day = open_entry_dates.get(held_sym)
+                if entry_day is not None:
+                    missing_sessions = int((spy_session_dates > entry_day).sum())
+                else:
+                    missing_sessions = max(1, int(p.missing_bar_liquidation_grace))
+
+            if p.missing_bar_liquidation_grace > 0 and missing_sessions >= p.missing_bar_liquidation_grace:
+                signals.append({
+                    "kind": "exit_intent",
+                    "symbol": held_sym,
+                    "slice_combination": open_slice_labels.get(held_sym, f"strategy={name}"),
+                    "action": "exit",
+                    "timeframe": "1d",
+                    "reason": f"strategy_exit ({name}): stale_or_delisted_symbol({missing_sessions}d)",
+                    "timestamp_utc": now_ts.isoformat(),
+                })
+                emitted_exit_symbols.add(held_sym)
+                strategy_owned_open.discard(held_sym)
+            elif missing_sessions > 0:
+                signals.append({
+                    "kind": "state_unavailable",
+                    "symbol": held_sym,
+                    "timeframe": "1d",
+                    "reason": f"stale_held_symbol_bar({missing_sessions}d)",
+                    "timestamp_utc": now_ts.isoformat(),
+                })
 
     vix_df = None
     try:
@@ -1307,9 +1397,38 @@ def scan_strategy_signals(
             risk_fraction=limits.risk_fraction_per_trade,
             conviction=cand.conviction,
         )
+        r_per_share = cand.stop_atr_mult * cand.atr if (cand.atr > 0 and cand.stop_atr_mult > 0) else 0.0
+        if (
+            qty > 0
+            and r_per_share > 0.0
+            and getattr(limits, "max_aggregate_open_risk_pct", None)
+            and limits.account_equity_for_sizing
+        ):
+            from price.stops import check_aggregate_risk_budget
+            _, cur_risk_detail = check_aggregate_risk_budget(
+                proposed_r_dollars=0.0,
+                states=active_stop_states,
+                equity=limits.account_equity_for_sizing,
+                max_aggregate_open_risk_pct=limits.max_aggregate_open_risk_pct,
+            )
+            cur_open_risk = float(cur_risk_detail.get("current_open_risk_dollars") or 0.0)
+            risk_budget = float(limits.max_aggregate_open_risk_pct) * float(limits.account_equity_for_sizing)
+            if cur_open_risk + qty * r_per_share > risk_budget:
+                capped_qty = int(math.floor(max(0.0, risk_budget - cur_open_risk) / r_per_share))
+                if capped_qty >= 1:
+                    qty = capped_qty
+
+        if qty > 0 and cand.close_adj > 0.0 and limits.account_equity_for_sizing:
+            lev_mult = float(getattr(limits, "target_leverage_multiple", 1.0) or 1.0)
+            gross_budget = float(limits.account_equity_for_sizing) * lev_mult
+            if open_positions_notional + qty * cand.close_adj > gross_budget:
+                cash_qty = int(math.floor(max(0.0, gross_budget - open_positions_notional) / cand.close_adj))
+                if cash_qty >= 1:
+                    qty = cash_qty
+
         candidate_group = risk_group_key(cand.symbol, cand.slice_combination)
         proposed_r_dollars = (
-            cand.stop_atr_mult * cand.atr * qty if qty > 0 and cand.atr > 0 else None
+            r_per_share * qty if qty > 0 and r_per_share > 0.0 else None
         )
 
         knife_blocked = False
@@ -1399,7 +1518,7 @@ def scan_strategy_signals(
             "risk_group": candidate_group,
             "exit_horizon": cand.exit_horizon,
             "stop_atr_mult": cand.stop_atr_mult,
-            "sizing_atr": round(cand.atr, 4),
+            "sizing_atr": round(cand.atr, 8),
             "sizing_mode": "strategy_volatility_rail",
             "conviction": cand.conviction,
             "regime_symbol": BENCHMARK_SYMBOL,
@@ -1414,6 +1533,19 @@ def scan_strategy_signals(
             sector_commit.append({"symbol": cand.symbol, "market_value": qty * cand.close_adj})
             open_position_risk_groups[cand.symbol] = candidate_group
             open_positions_notional += qty * cand.close_adj
+            if r_per_share > 0.0 and qty > 0:
+                from price.stops import StopState
+                active_stop_states[cand.symbol] = StopState(
+                    symbol=cand.symbol,
+                    side="long",
+                    qty=qty,
+                    entry_price=cand.close_adj,
+                    initial_stop_price=cand.close_adj - r_per_share,
+                    current_stop_price=cand.close_adj - r_per_share,
+                    r_per_share=r_per_share,
+                    stage="initial",
+                    extreme_price=cand.close_adj,
+                )
         signals.append(sig)
 
     return signals

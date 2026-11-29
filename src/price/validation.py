@@ -10,7 +10,9 @@ That keeps this module easy to unit-test with small synthetic frames and
 reusable for any slice, any symbol, any timeframe.
 """
 
+import json
 import math
+from pathlib import Path
 import re
 from statistics import NormalDist
 from typing import Dict, Iterator, Optional, Sequence, Tuple, Union
@@ -359,6 +361,106 @@ def deflated_sharpe(
         skewness=skewness,
         kurtosis=kurtosis,
     )
+
+
+DEFAULT_TRIAL_REGISTRY_PATH = Path(__file__).resolve().parents[2] / "research" / "trial_registry.yaml"
+
+
+def mean_pairwise_correlation(corr_matrix: Union[np.ndarray, pd.DataFrame, Sequence[Sequence[float]]]) -> float:
+    """Return the non-negative mean off-diagonal correlation in [0.0, 1.0)."""
+    mat = np.asarray(corr_matrix, dtype=float)
+    if mat.ndim != 2 or mat.shape[0] != mat.shape[1] or mat.shape[0] < 2:
+        return 0.0
+    k = mat.shape[0]
+    off_mask = ~np.eye(k, dtype=bool)
+    vals = mat[off_mask]
+    vals = vals[np.isfinite(vals)]
+    if vals.size == 0:
+        return 0.0
+    clipped = np.clip(vals, 0.0, 0.9999)
+    return float(np.mean(clipped))
+
+
+def effective_trials_from_correlations(
+    corr_matrix: Union[np.ndarray, pd.DataFrame, Sequence[Sequence[float]]],
+    n_trials: Optional[int] = None,
+) -> float:
+    """Correlation-clustered effective trial count via eigenvalue participation ratio.
+
+    For a KxK correlation matrix with positive off-diagonal dependence, computes
+    the participation ratio `(sum lambda_i)^2 / sum(lambda_i^2)` on the clipped
+    non-negative correlation matrix (so negative correlations never artificially
+    deflate `N_eff`). When extrapolating to a larger pre-registered `n_trials > K`
+    budget, applies the equicorrelation participation ratio `N / (1 + (N - 1) * rho_bar^2)`.
+    """
+    mat = np.asarray(corr_matrix, dtype=float)
+    if mat.ndim != 2 or mat.shape[0] != mat.shape[1] or mat.shape[0] < 2:
+        target = int(n_trials) if (n_trials is not None and int(n_trials) >= 1) else 1
+        return float(target)
+
+    k = mat.shape[0]
+    target_n = int(n_trials) if n_trials is not None else k
+    if target_n <= 1:
+        return 1.0
+
+    clean = np.where(np.isfinite(mat), mat, 0.0)
+    clean = 0.5 * (clean + clean.T)
+    pos_corr = np.clip(clean, 0.0, 0.9999)
+    np.fill_diagonal(pos_corr, 1.0)
+
+    if target_n == k:
+        eigvals = np.clip(np.linalg.eigvalsh(pos_corr), 0.0, None)
+        denom = float(np.sum(eigvals ** 2))
+        if denom <= 0.0:
+            return float(target_n)
+        n_eff = float((np.sum(eigvals) ** 2) / denom)
+    else:
+        rho_bar = mean_pairwise_correlation(pos_corr)
+        n_eff = float(target_n) / (1.0 + float(target_n - 1) * (rho_bar ** 2))
+
+    return float(min(float(target_n), max(1.0, n_eff)))
+
+
+def correlated_null_sharpe_dispersion(
+    n_obs: Union[int, float],
+    mean_correlation: float = 0.0,
+) -> float:
+    """Theoretical per-bar Sharpe dispersion under a correlated zero-alpha null.
+
+    Equals `sqrt((1 - rho_bar) / T)` on the observation frequency, avoiding
+    distortion when historical registry trials lack full daily OOS curves.
+    """
+    if n_obs is None or not math.isfinite(float(n_obs)) or float(n_obs) <= 1.0:
+        return 0.0
+    rho = max(0.0, min(0.9999, float(mean_correlation) if math.isfinite(mean_correlation) else 0.0))
+    return math.sqrt((1.0 - rho) / float(n_obs))
+
+
+def load_trial_registry(registry_path: Optional[Union[str, Path]] = None) -> Dict[str, object]:
+    """Load the versioned pre-registered trial registry (JSON-subset YAML)."""
+    target = Path(registry_path) if registry_path is not None else DEFAULT_TRIAL_REGISTRY_PATH
+    if not target.exists():
+        return {"trials": []}
+    lines = [
+        line for line in target.read_text(encoding="utf-8").splitlines()
+        if not line.lstrip().startswith("#")
+    ]
+    payload = json.loads("\n".join(lines))
+    return payload if isinstance(payload, dict) else {"trials": []}
+
+
+def load_registered_trial_count(
+    registry_path: Optional[Union[str, Path]] = None,
+    fallback_count: int = 10,
+) -> int:
+    """Return the pre-registered hypothesis count (`>= fallback_count`)."""
+    try:
+        reg = load_trial_registry(registry_path=registry_path)
+        trials = reg.get("trials", [])
+        reg_count = len(trials) if isinstance(trials, list) else 0
+        return max(int(fallback_count), int(reg_count))
+    except Exception:  # noqa: BLE001
+        return max(1, int(fallback_count))
 
 
 def overfit_ratio(is_sharpe: float, oos_sharpe: float) -> float:
