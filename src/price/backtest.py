@@ -26,8 +26,10 @@ from price.cost_model import CostModel
 from price.risk_limits import check_sector_concentration_cap
 from price.strategies import (
     BENCHMARK_SYMBOL,
+    RETIRED_LIVE_STRATEGIES,
     STRATEGY_NAMES,
     CandidateEntry,
+    MarketSnapshot,
     StrategyParameters,
     build_symbol_panel,
     classify_macro_regime,
@@ -58,8 +60,15 @@ class BacktestConfig:
     breakeven_trigger_r: float = 1.0
     etf_leg_cost_bps: float = 2.0
     stock_leg_cost_bps: float = 5.0
-    execution_timing: str = "near_close"  # "near_close" | "next_open"
+    execution_timing: str = "live_delayed"  # "live_delayed" | "near_close" | "next_open"
     adverse_gap_atr_mult: float = 1.0
+    delayed_entry_premium_atr_mult: float = 0.25
+    delayed_entry_premium_cap_bps: float = 100.0
+    delayed_adverse_atr_mult: float = 1.0
+    delayed_adverse_cap_bps: float = 200.0
+    effective_hypothesis_trials: int = 10
+    min_cross_trial_sharpe_dispersion: float = 0.015
+    missing_bar_liquidation_grace: int = 3
     warmup_bars: int = 205
     oos_split_fraction: float = 0.60
 
@@ -83,6 +92,8 @@ class OpenLot:
     exit_horizon: int
     bars_held: int = 0
     stage: str = "initial"
+    last_known_close: float = 0.0
+    missing_bar_streak: int = 0
 
     def current_open_risk_dollars(self) -> float:
         at_risk_per_share = max(0.0, self.entry_price - self.stop_price)
@@ -206,7 +217,8 @@ def compute_performance_metrics(
     avg_exp = float(curve["exposure_pct"].mean()) if "exposure_pct" in curve.columns else 0.0
     total_traded = float(curve["traded_notional"].sum()) if "traded_notional" in curve.columns else 0.0
     avg_eq = float(np.mean(eq)) if len(eq) > 0 else initial_equity
-    ann_turnover = (total_traded / max(avg_eq, 1.0)) / years
+    # Single-sided annualized portfolio turnover (`traded_notional` sums both buys and sells).
+    ann_turnover = (0.5 * total_traded / max(avg_eq, 1.0)) / years
 
     start_d = str(curve["date"].iloc[0])[:10]
     end_d = str(curve["date"].iloc[-1])[:10]
@@ -281,7 +293,7 @@ def run_portfolio_backtest(
     """Run an event-driven daily portfolio simulation for `strategy_name`."""
     cfg = config or BacktestConfig()
     p = params or StrategyParameters()
-    if cfg.execution_timing not in ("near_close", "next_open"):
+    if cfg.execution_timing not in ("live_delayed", "near_close", "next_open"):
         raise ValueError(f"Unsupported execution_timing={cfg.execution_timing!r}")
 
     sym_panel = dict(panel) if panel is not None else build_symbol_panel(raw_frames, params=p)
@@ -341,13 +353,18 @@ def run_portfolio_backtest(
         snap_metrics: Mapping[str, object],
         day: pd.Timestamp,
         use_open_price: bool,
+        check_delayed_drift: bool = False,
     ) -> float:
         nonlocal cash
         traded = 0.0
         current_equity = cash + sum(
             lot.qty * (
                 snap_metrics[sym].open_adj if (use_open_price and sym in snap_metrics)
-                else (snap_metrics[sym].close_adj if sym in snap_metrics else lot.entry_price)
+                else (
+                    snap_metrics[sym].close_adj
+                    if sym in snap_metrics
+                    else (lot.last_known_close if lot.last_known_close > 0 else lot.entry_price)
+                )
             )
             for sym, lot in open_lots.items()
         )
@@ -371,6 +388,23 @@ def run_portfolio_backtest(
                 if gap_down > cfg.adverse_gap_atr_mult * cand.atr:
                     continue
 
+            # Live-parity adverse drift + winner-capture limit-price guards (`paper_trade.py`)
+            if check_delayed_drift and cand.atr > 0 and cand.close_adj > 0:
+                if cfg.delayed_adverse_atr_mult > 0:
+                    adv_bps = (cand.atr / cand.close_adj) * 10_000.0 * cfg.delayed_adverse_atr_mult
+                    if cfg.delayed_adverse_cap_bps > 0:
+                        adv_bps = min(adv_bps, cfg.delayed_adverse_cap_bps)
+                    adverse_move_bps = ((cand.close_adj - ref_px) / cand.close_adj) * 10_000.0
+                    if adverse_move_bps > adv_bps:
+                        continue
+                if cfg.delayed_entry_premium_atr_mult >= 0:
+                    prem_bps = (cand.atr / cand.close_adj) * 10_000.0 * cfg.delayed_entry_premium_atr_mult
+                    if cfg.delayed_entry_premium_cap_bps > 0:
+                        prem_bps = min(prem_bps, cfg.delayed_entry_premium_cap_bps)
+                    limit_px = cand.close_adj * (1.0 + prem_bps / 10_000.0)
+                    if ref_px > limit_px:
+                        continue
+
             cost_frac = _leg_cost_fraction(cand.symbol, cfg)
             fill_px = ref_px * (1.0 + cost_frac)
 
@@ -384,8 +418,9 @@ def run_portfolio_backtest(
             ):
                 continue
 
+            sizing_px = cand.close_adj if check_delayed_drift and cand.close_adj > 0 else fill_px
             qty = compute_volatility_sized_qty(
-                price=fill_px,
+                price=sizing_px,
                 atr=cand.atr,
                 stop_atr_mult=cand.stop_atr_mult,
                 max_notional=max_notional,
@@ -429,10 +464,13 @@ def run_portfolio_backtest(
                 highest_price=fill_px,
                 exit_horizon=cand.exit_horizon,
                 bars_held=0,
+                last_known_close=float(m.close_adj),
+                missing_bar_streak=0,
             )
         return traded
 
     prev_equity = float(cfg.initial_equity)
+    prev_snap: Optional[MarketSnapshot] = None
 
     for day in dates:
         snap = snapshot_from_panel(sym_panel, day, vix_series=vix_series)
@@ -455,12 +493,25 @@ def run_portfolio_backtest(
                 )
                 pending_entries = []
 
-        # Phase B: intrabar protective stops + trailing ratchet on existing lots
+        # Phase B: intrabar protective stops + trailing ratchet + delisting liquidation
         for sym in list(open_lots.keys()):
             lot = open_lots[sym]
             m = snap.metrics.get(sym)
             if m is None:
+                lot.missing_bar_streak += 1
+                if (
+                    cfg.missing_bar_liquidation_grace > 0
+                    and lot.missing_bar_streak >= cfg.missing_bar_liquidation_grace
+                ):
+                    liq_px = lot.last_known_close if lot.last_known_close > 0 else lot.entry_price
+                    proceeds, _ = _close_lot(lot, liq_px, day, "stale_or_delisted_symbol")
+                    traded_today += proceeds
+                    del open_lots[sym]
                 continue
+
+            lot.missing_bar_streak = 0
+            lot.last_known_close = float(m.close_adj)
+
             # Only check intrabar stop on bars strictly after entry (or same day if entered at open)
             entered_earlier = (lot.entry_date < day) or (cfg.execution_timing == "next_open" and lot.entry_date == day)
             if entered_earlier and m.low_adj <= lot.stop_price:
@@ -481,51 +532,108 @@ def run_portfolio_backtest(
                     lot.stop_price = new_stop
                     lot.stage = "trailing" if chandelier > lot.entry_price else "breakeven"
 
-        # Phase C: evaluate horizon exits + strategy decision at daily close
-        horizon_exits: Dict[str, str] = {}
-        for sym, lot in open_lots.items():
-            m = snap.metrics.get(sym)
-            if m is None:
-                continue
-            if lot.exit_horizon > 0 and lot.bars_held >= lot.exit_horizon:
-                if lot.unrealized_r(m.close_adj) < cfg.breakeven_trigger_r:
-                    horizon_exits[sym] = f"horizon_reached({lot.bars_held}>={lot.exit_horizon})"
+        # Phase C: evaluate horizon exits + strategy decision
+        if cfg.execution_timing == "live_delayed":
+            # Exact live architecture (`t-1` completed daily bar -> `t` 15:40 ET near-close fill):
+            # Warehouse at 15:40 ET on `day` holds bars through `prev_snap.as_of` (`t-1`).
+            if prev_snap is not None:
+                horizon_exits_delayed: Dict[str, str] = {}
+                for sym, lot in open_lots.items():
+                    m_now = snap.metrics.get(sym)
+                    if m_now is None:
+                        continue
+                    if lot.exit_horizon > 0 and lot.bars_held >= lot.exit_horizon:
+                        if lot.unrealized_r(m_now.close_adj) < cfg.breakeven_trigger_r:
+                            horizon_exits_delayed[sym] = f"horizon_reached({lot.bars_held}>={lot.exit_horizon})"
 
-        open_sleeves = {sym: lot.sleeve for sym, lot in open_lots.items()}
-        plan = evaluate_strategy(
-            strategy_name,
-            snap,
-            open_symbols=list(open_lots.keys()),
-            open_sleeves=open_sleeves,
-            params=p,
-        )
+                effective_snap = prev_snap
+                if snap.blackout and not prev_snap.blackout:
+                    effective_snap = MarketSnapshot(
+                        as_of=prev_snap.as_of,
+                        metrics=prev_snap.metrics,
+                        vix_close=prev_snap.vix_close,
+                        vix_sma=prev_snap.vix_sma,
+                        blackout=True,
+                    )
 
-        combined_exits: Dict[str, str] = dict(horizon_exits)
-        for st_ex in plan.exits:
-            combined_exits.setdefault(st_ex.symbol, st_ex.reason)
-
-        if cfg.execution_timing == "near_close":
-            for sym, reason in combined_exits.items():
-                lot = open_lots.get(sym)
-                m = snap.metrics.get(sym)
-                if lot is not None and m is not None:
-                    proceeds, _ = _close_lot(lot, m.close_adj, day, reason)
-                    traded_today += proceeds
-                    del open_lots[sym]
-
-            if plan.entries:
-                traded_today += _try_enter_candidates(
-                    plan.entries, snap.metrics, day, use_open_price=False
+                open_sleeves = {sym: lot.sleeve for sym, lot in open_lots.items()}
+                plan = evaluate_strategy(
+                    strategy_name,
+                    effective_snap,
+                    open_symbols=list(open_lots.keys()),
+                    open_sleeves=open_sleeves,
+                    params=p,
                 )
+
+                combined_exits_delayed: Dict[str, str] = dict(horizon_exits_delayed)
+                for st_ex in plan.exits:
+                    combined_exits_delayed.setdefault(st_ex.symbol, st_ex.reason)
+
+                for sym, reason in combined_exits_delayed.items():
+                    lot = open_lots.get(sym)
+                    m_now = snap.metrics.get(sym)
+                    if lot is not None and m_now is not None:
+                        proceeds, _ = _close_lot(lot, m_now.close_adj, day, reason)
+                        traded_today += proceeds
+                        del open_lots[sym]
+
+                if plan.entries and not snap.blackout:
+                    traded_today += _try_enter_candidates(
+                        plan.entries,
+                        snap.metrics,
+                        day,
+                        use_open_price=False,
+                        check_delayed_drift=True,
+                    )
         else:
-            pending_exits = combined_exits
-            pending_entries = list(plan.entries)
+            horizon_exits: Dict[str, str] = {}
+            for sym, lot in open_lots.items():
+                m = snap.metrics.get(sym)
+                if m is None:
+                    continue
+                if lot.exit_horizon > 0 and lot.bars_held >= lot.exit_horizon:
+                    if lot.unrealized_r(m.close_adj) < cfg.breakeven_trigger_r:
+                        horizon_exits[sym] = f"horizon_reached({lot.bars_held}>={lot.exit_horizon})"
+
+            open_sleeves = {sym: lot.sleeve for sym, lot in open_lots.items()}
+            plan = evaluate_strategy(
+                strategy_name,
+                snap,
+                open_symbols=list(open_lots.keys()),
+                open_sleeves=open_sleeves,
+                params=p,
+            )
+
+            combined_exits: Dict[str, str] = dict(horizon_exits)
+            for st_ex in plan.exits:
+                combined_exits.setdefault(st_ex.symbol, st_ex.reason)
+
+            if cfg.execution_timing == "near_close":
+                for sym, reason in combined_exits.items():
+                    lot = open_lots.get(sym)
+                    m = snap.metrics.get(sym)
+                    if lot is not None and m is not None:
+                        proceeds, _ = _close_lot(lot, m.close_adj, day, reason)
+                        traded_today += proceeds
+                        del open_lots[sym]
+
+                if plan.entries:
+                    traded_today += _try_enter_candidates(
+                        plan.entries, snap.metrics, day, use_open_price=False
+                    )
+            else:
+                pending_exits = combined_exits
+                pending_entries = list(plan.entries)
+
+        prev_snap = snap
 
         # Phase D: mark portfolio equity at today's close
         pos_value = 0.0
         for sym, lot in open_lots.items():
             m = snap.metrics.get(sym)
-            px = m.close_adj if m is not None else lot.entry_price
+            px = m.close_adj if m is not None else (
+                lot.last_known_close if lot.last_known_close > 0 else lot.entry_price
+            )
             pos_value += float(lot.qty) * px
 
         equity_eod = cash + pos_value
@@ -639,17 +747,21 @@ def run_benchmark_backtest(
 
 
 def _attach_dsr_and_readiness(
-    near_close_results: Dict[str, BacktestResult],
+    primary_results: Dict[str, BacktestResult],
     next_open_results: Dict[str, BacktestResult],
     benchmark: BacktestResult,
+    config: Optional[BacktestConfig] = None,
 ) -> None:
-    """Compute cross-strategy DSR (n_trials=3) and pre-registered readiness verdicts."""
+    """Compute cross-strategy DSR (`N=10` hypothesis budget) and pre-registered readiness verdicts."""
+    cfg = config or BacktestConfig()
+    n_trials = max(int(cfg.effective_hypothesis_trials), len(STRATEGY_NAMES))
+
     daily_oos_sharpes: Dict[str, Tuple[float, int, float, float]] = {}
-    for name, res in near_close_results.items():
+    for name, res in primary_results.items():
         curve = res.equity_curve
         if len(curve) < 10:
             continue
-        split_idx = max(2, min(len(curve) - 2, int(round(len(curve) * 0.60))))
+        split_idx = max(2, min(len(curve) - 2, int(round(len(curve) * cfg.oos_split_fraction))))
         oos_r = curve.iloc[split_idx:]["daily_ret"].to_numpy(dtype=float)
         oos_r = oos_r[np.isfinite(oos_r)]
         if len(oos_r) < 10:
@@ -670,18 +782,23 @@ def _attach_dsr_and_readiness(
     trial_srs = [vals[0] for vals in daily_oos_sharpes.values()]
     bench_oos_dd = benchmark.out_of_sample_summary.max_drawdown
 
-    for name, res in near_close_results.items():
+    for name, res in primary_results.items():
         if name in daily_oos_sharpes and trial_srs:
             obs_sr, n_obs, skew, kurt = daily_oos_sharpes[name]
+            dispersion_floor = max(
+                float(cfg.min_cross_trial_sharpe_dispersion),
+                0.5 / math.sqrt(max(n_obs, 1)),
+            )
             res.dsr_out_of_sample = round(
                 deflated_sharpe(
                     trial_sharpes=trial_srs,
-                    n_trials=len(STRATEGY_NAMES),
+                    n_trials=n_trials,
                     observed_sr=obs_sr,
                     n_obs=n_obs,
                     skewness=skew,
                     kurtosis=kurt,
                     benchmark_sr=0.0,
+                    min_sharpe_dispersion=dispersion_floor,
                 ),
                 4,
             )
@@ -690,6 +807,8 @@ def _attach_dsr_and_readiness(
         next_open_oos = next_open_results[name].out_of_sample_summary if name in next_open_results else None
         reasons: List[str] = []
 
+        if name in RETIRED_LIVE_STRATEGIES:
+            reasons.append("strategy_retired_single_stock_survivorship_bias")
         if oos.days < 120:
             reasons.append(f"insufficient_oos_days({oos.days}<120)")
         if oos.sharpe < 0.65:
@@ -723,7 +842,7 @@ def evaluate_strategy_suite(
     params: Optional[StrategyParameters] = None,
     vix_series: Optional[pd.DataFrame] = None,
 ) -> Dict[str, object]:
-    """Evaluate all three pre-specified strategies + SPY benchmark under near-close and next-open."""
+    """Evaluate strategies + SPY benchmark under realizable `live_delayed`, idealized `near_close`, and `next_open`."""
     cfg = config or BacktestConfig()
     p = params or StrategyParameters()
 
@@ -732,14 +851,19 @@ def evaluate_strategy_suite(
         raw_frames = load_frames_from_warehouse(all_syms)
 
     panel = build_symbol_panel(raw_frames, params=p)
+    live_cfg = BacktestConfig(**{**asdict(cfg), "execution_timing": "live_delayed"})
     near_cfg = BacktestConfig(**{**asdict(cfg), "execution_timing": "near_close"})
     open_cfg = BacktestConfig(**{**asdict(cfg), "execution_timing": "next_open"})
 
-    benchmark = run_benchmark_backtest(raw_frames, config=near_cfg, params=p, panel=panel)
+    benchmark = run_benchmark_backtest(raw_frames, config=live_cfg, params=p, panel=panel)
+    live_results: Dict[str, BacktestResult] = {}
     near_results: Dict[str, BacktestResult] = {}
     open_results: Dict[str, BacktestResult] = {}
 
     for name in STRATEGY_NAMES:
+        live_results[name] = run_portfolio_backtest(
+            name, raw_frames, config=live_cfg, params=p, vix_series=vix_series, panel=panel
+        )
         near_results[name] = run_portfolio_backtest(
             name, raw_frames, config=near_cfg, params=p, vix_series=vix_series, panel=panel
         )
@@ -747,10 +871,12 @@ def evaluate_strategy_suite(
             name, raw_frames, config=open_cfg, params=p, vix_series=vix_series, panel=panel
         )
 
-    _attach_dsr_and_readiness(near_results, open_results, benchmark)
+    _attach_dsr_and_readiness(live_results, open_results, benchmark, config=live_cfg)
+    _attach_dsr_and_readiness(near_results, open_results, benchmark, config=near_cfg)
 
     return {
         "benchmark": benchmark,
+        "live_delayed": live_results,
         "near_close": near_results,
         "next_open": open_results,
         "symbols_loaded": sorted(panel.keys()),

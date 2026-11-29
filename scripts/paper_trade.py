@@ -393,6 +393,7 @@ def _handle_signals(
     }
     submitted_symbols_this_run: set[str] = set()
     closed_symbols_this_run: set[str] = set()
+    failed_exit_symbols: set[str] = set()
     equity_rth_open = is_nyse_rth_open(now_utc) if enforce_equity_rth else True
     near_close_open = (
         is_nyse_near_close(now_utc, near_close_minutes)
@@ -447,6 +448,19 @@ def _handle_signals(
             qty = int(sig.get("suggested_qty", 0))
             slice_label = sig["slice_combination"]
             signal_close = sig.get("close_adj")  # researched entry price (signal bar close)
+
+            if failed_exit_symbols and not dry_run:
+                counts["entry_blocked"] += 1
+                _append_audit({
+                    "action": "block",
+                    "reason": "exit_execution_failed",
+                    "blocked_reasons": (
+                        f"same-pass exit failed for {sorted(failed_exit_symbols)}; "
+                        "refusing replacement entry to preserve max-open and notional caps"
+                    ),
+                    **_strip_known_keys(sig, ["action"]),
+                })
+                continue
 
             if enforce_equity_rth and not dry_run and is_equity(str(symbol)) and not equity_rth_open:
                 counts["entry_blocked"] += 1
@@ -697,6 +711,9 @@ def _handle_signals(
 
                 result = close_position(symbol)
                 closed_symbols_this_run.add(symbol)
+                status_lower = str(result.get("status", "") or "").lower()
+                if result.get("error") or status_lower in {"rejected", "failed", "error"}:
+                    failed_exit_symbols.add(str(symbol).upper())
                 counts["exit_submitted"] += 1
                 _append_audit({
                     "action": "exit",
@@ -738,9 +755,13 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Paper-trade US equity strategies or monitored slices.")
     parser.add_argument(
         "--strategy",
-        choices=["monitored", "dual_sleeve", "hierarchical", "etf_momentum"],
+        choices=["monitored", "etf_momentum", "dual_sleeve"],
         default="monitored",
-        help="Signal engine to run: 'monitored' (CSV book) or one of the pre-specified daily strategies.",
+        help=(
+            "Signal engine to run: 'etf_momentum' (locked live deployment strategy), "
+            "'dual_sleeve', or 'monitored' (legacy CSV book). Single-stock 'hierarchical' "
+            "is retired from live trading."
+        ),
     )
     parser.add_argument(
         "--near-close-minutes",
@@ -1119,6 +1140,7 @@ def main() -> int:
                     cost_model=cost_model,
                     entry_sync_blocked=not reconciliation_health.get("ok", False),
                     reconciliation_health=reconciliation_health,
+                    enforce_bar_freshness=True,
                 )
             counts = _handle_signals(
                 signals,

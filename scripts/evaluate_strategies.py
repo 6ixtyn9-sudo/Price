@@ -172,11 +172,12 @@ def _bootstrap_isolated_venv(venv_dir: Path, lock_path: Path) -> Path:
     return venv_python
 
 
-def _ensure_clean_runtime() -> None:
+def _ensure_clean_runtime(entry_script: Path | None = None) -> None:
     """Guarantee we execute inside a crash-free native NumPy/Pandas/PyArrow environment."""
     if os.environ.get("PRICE_EVAL_BOOTSTRAPPED") == "1":
         return
 
+    script_target = (entry_script if entry_script is not None else Path(__file__)).resolve()
     venv_dir = REPO_ROOT / ".venv"
     venv_python = venv_dir / "bin" / "python"
     lock_path = REPO_ROOT / "requirements.lock"
@@ -189,7 +190,7 @@ def _ensure_clean_runtime() -> None:
             env["PRICE_EVAL_BOOTSTRAPPED"] = "1"
             env["PYTHONNOUSERSITE"] = "1"
             env["PYTHONPATH"] = str(SRC_DIR)
-            os.execve(str(venv_python), [str(venv_python), str(Path(__file__).resolve()), *sys.argv[1:]], env)
+            os.execve(str(venv_python), [str(venv_python), str(script_target), *sys.argv[1:]], env)
 
     active_python = venv_python if in_project_venv else Path(sys.executable)
     rc = _probe_native_stack(active_python)
@@ -211,7 +212,7 @@ def _ensure_clean_runtime() -> None:
     env["PRICE_EVAL_BOOTSTRAPPED"] = "1"
     env["PYTHONNOUSERSITE"] = "1"
     env["PYTHONPATH"] = str(SRC_DIR)
-    os.execve(str(target_python), [str(target_python), str(Path(__file__).resolve()), *sys.argv[1:]], env)
+    os.execve(str(target_python), [str(target_python), str(script_target), *sys.argv[1:]], env)
 
 
 def _needs_symbol_backfill(sym: str, days: int, load_fn, warehouse_dir: Path) -> bool:
@@ -280,7 +281,7 @@ def _maybe_ingest_missing(days: int) -> None:
             )
 
 
-def _load_vix_isolated():
+def _load_vix_isolated(target_days: int = 365 * 12):
     """Fetch/read daily VIX in a child process when using the default fetcher."""
     global fetch_vix_daily
     from price.external_data import _read_cached, fetch_vix_daily as _default_fetch_vix
@@ -288,15 +289,18 @@ def _load_vix_isolated():
     if fetch_vix_daily is not None and fetch_vix_daily is not _default_fetch_vix:
         return fetch_vix_daily()
 
+    lookback = max(int(target_days) + 400, 365 * 12)
     cached = _read_cached("vix_daily", max_age_hours=24)
-    if cached is not None and not cached.empty:
-        return cached
+    if cached is not None and not cached.empty and "bar_ts_utc" in cached.columns:
+        span_days = int((cached["bar_ts_utc"].max() - cached["bar_ts_utc"].min()).days)
+        if span_days >= int(lookback * 0.70):
+            return cached
 
     env = os.environ.copy()
     env["PYTHONNOUSERSITE"] = "1"
     env["PYTHONPATH"] = str(SRC_DIR)
     subprocess.run(
-        [sys.executable, "-c", "from price.external_data import fetch_vix_daily; fetch_vix_daily()"],
+        [sys.executable, "-c", f"from price.external_data import fetch_vix_daily; fetch_vix_daily(lookback_days={lookback})"],
         env=env,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -355,7 +359,7 @@ def main() -> int:
     args = parser.parse_args()
 
     from price.backtest import BacktestConfig, evaluate_strategy_suite
-    from price.strategies import STRATEGY_NAMES
+    from price.strategies import LOCKED_DEPLOYMENT_STRATEGY, RETIRED_LIVE_STRATEGIES, STRATEGY_NAMES
 
     if args.ingest_missing:
         _maybe_ingest_missing(args.days)
@@ -368,7 +372,7 @@ def main() -> int:
 
     vix_df = None
     try:
-        vix_df = _load_vix_isolated()
+        vix_df = _load_vix_isolated(target_days=args.days)
     except Exception:  # noqa: BLE001
         vix_df = None
 
@@ -376,6 +380,7 @@ def main() -> int:
     suite = evaluate_strategy_suite(config=cfg, vix_series=vix_df)
     loaded = suite["symbols_loaded"]
     bench = suite["benchmark"]
+    live_map = suite["live_delayed"]
     near_map = suite["near_close"]
     open_map = suite["next_open"]
 
@@ -391,42 +396,53 @@ def main() -> int:
     start_d = str(bench.equity_curve["date"].iloc[0])[:10]
     end_d = str(bench.equity_curve["date"].iloc[-1])[:10]
     print(
-        f"Loaded {len(loaded)} symbols | Evaluation window: {start_d} -> {end_d} ({bench.full_summary.days} trading days)",
+        f"Loaded {len(loaded)} symbols | Evaluation window: {start_d} -> {end_d} ({bench.full_summary.days} trading days)\n"
+        f"Locked Live Deployment Candidate: {LOCKED_DEPLOYMENT_STRATEGY} | Retired From Live: {', '.join(RETIRED_LIVE_STRATEGIES)}",
         flush=True,
     )
 
     full_rows = [("spy_buy_and_hold", bench.full_summary)] + [
-        (name, near_map[name].full_summary) for name in STRATEGY_NAMES
+        (name, live_map[name].full_summary) for name in STRATEGY_NAMES
     ]
-    _print_summary_table("FULL-SAMPLE PERFORMANCE (NEAR-CLOSE EXECUTION, NET OF COSTS)", full_rows)
+    _print_summary_table(
+        "FULL-SAMPLE PERFORMANCE (REALIZABLE LIVE-DELAYED: PRIOR CLOSE SIGNAL -> NEAR-CLOSE FILL, SINGLE-SIDED TURNOVER)",
+        full_rows,
+    )
 
     oos_rows = [("spy_buy_and_hold", bench.out_of_sample_summary)] + [
-        (name, near_map[name].out_of_sample_summary) for name in STRATEGY_NAMES
+        (name, live_map[name].out_of_sample_summary) for name in STRATEGY_NAMES
     ]
-    _print_summary_table("OUT-OF-SAMPLE PERFORMANCE (TRAILING 40% CHRONOLOGICAL WINDOW)", oos_rows)
-
-    print("\nOUT-OF-SAMPLE ROBUSTNESS, NEXT-OPEN DELAY STRESS & DEPLOYMENT VERDICT")
-    print("=" * 108)
-    print(
-        f"{'Strategy':<18} {'OOS Sharpe':>10} {'NextOpen SR':>12} {'NextOpen Ret':>13} "
-        f"{'DSR (N=3)':>10} {'Verdict':>9}  Gate Notes"
+    _print_summary_table(
+        "OUT-OF-SAMPLE PERFORMANCE (TRAILING 40% CHRONOLOGICAL WINDOW, REALIZABLE LIVE-DELAYED)",
+        oos_rows,
     )
-    print("-" * 108)
+
+    n_trials_label = f"DSR (N={cfg.effective_hypothesis_trials})"
+    print("\nOUT-OF-SAMPLE EXECUTION PARITY, DELAY STRESS & DEPLOYMENT VERDICT (PRIMARY: LIVE-DELAYED)")
+    print("=" * 118)
+    print(
+        f"{'Strategy':<18} {'LiveDel SR':>10} {'SameBar SR':>10} {'NextOpen SR':>11} {'NextOpen Ret':>12} "
+        f"{n_trials_label:>11} {'Verdict':>8}  Gate Notes"
+    )
+    print("-" * 118)
     for name in STRATEGY_NAMES:
+        lv = live_map[name]
         nr = near_map[name]
         op = open_map[name]
-        dsr_str = f"{nr.dsr_out_of_sample:.3f}" if nr.dsr_out_of_sample is not None else "n/a"
-        notes = ", ".join(nr.readiness_reasons)
+        dsr_str = f"{lv.dsr_out_of_sample:.3f}" if lv.dsr_out_of_sample is not None else "n/a"
+        tag = f"{name}*" if name == LOCKED_DEPLOYMENT_STRATEGY else name
+        notes = ", ".join(lv.readiness_reasons)
         print(
-            f"{name:<18} {nr.out_of_sample_summary.sharpe:10.2f} "
-            f"{op.out_of_sample_summary.sharpe:12.2f} "
-            f"{_fmt_pct(op.out_of_sample_summary.total_return):>13} "
-            f"{dsr_str:>10} {nr.readiness_verdict:>9}  {notes}"
+            f"{tag:<18} {lv.out_of_sample_summary.sharpe:10.2f} "
+            f"{nr.out_of_sample_summary.sharpe:10.2f} "
+            f"{op.out_of_sample_summary.sharpe:11.2f} "
+            f"{_fmt_pct(op.out_of_sample_summary.total_return):>12} "
+            f"{dsr_str:>11} {lv.readiness_verdict:>8}  {notes}"
         )
 
-    print("\nMACRO REGIME ATTRIBUTION (ANNUALIZED RETURN / SHARPE / EXPOSURE)")
+    print("\nMACRO REGIME ATTRIBUTION (REALIZABLE LIVE-DELAYED: ANNUALIZED RETURN / SHARPE / EXPOSURE)")
     print("=" * 108)
-    for label, res in [("spy_buy_and_hold", bench)] + [(n, near_map[n]) for n in STRATEGY_NAMES]:
+    for label, res in [("spy_buy_and_hold", bench)] + [(n, live_map[n]) for n in STRATEGY_NAMES]:
         parts = []
         for reg in ("bull", "neutral", "bear"):
             rb = res.regime_breakdown.get(reg, {})
@@ -442,9 +458,12 @@ def main() -> int:
         payload = {
             "window_start": start_d,
             "window_end": end_d,
+            "locked_deployment_strategy": LOCKED_DEPLOYMENT_STRATEGY,
+            "retired_live_strategies": list(RETIRED_LIVE_STRATEGIES),
             "symbols_loaded": loaded,
             "config": asdict(cfg),
             "benchmark": _serialize_result(bench),
+            "live_delayed": {k: _serialize_result(v) for k, v in live_map.items()},
             "near_close": {k: _serialize_result(v) for k, v in near_map.items()},
             "next_open": {k: _serialize_result(v) for k, v in open_map.items()},
         }
