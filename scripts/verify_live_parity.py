@@ -49,7 +49,9 @@ def build_synthetic_parity_frames(total_sessions: int = 260) -> Dict[str, "pd.Da
 
     nyse = mcal.get_calendar("NYSE")
     sched = nyse.schedule(start_date="2024-01-02", end_date="2026-06-30")
-    dates = pd.DatetimeIndex(sched.index[:total_sessions]).tz_localize("UTC")
+    # Stamp at midnight America/New_York converted to UTC (04:00/05:00 UTC),
+    # matching real Yahoo Finance daily equity bars across EDT/EST.
+    dates = pd.DatetimeIndex(sched.index[:total_sessions]).tz_localize("America/New_York").tz_convert("UTC")
     n = len(dates)
 
     rng = np.random.default_rng(19)
@@ -162,8 +164,10 @@ def run_parity_verification(
 
         orig_wh_dir = wh.WAREHOUSE_DIR
         orig_halt = rl.HALT_FLAG_PATH
+        orig_cooldown = rl.COOLDOWN_JOURNAL_PATH
         orig_journal = tr.TRADE_JOURNAL_PATH
         orig_stop_path = stops_mod.STOP_STATE_PATH
+        orig_stopout = stops_mod.STOPOUT_JOURNAL_PATH
         orig_get_pos = st.get_open_positions
         orig_pm_pos = tr.get_open_positions
         orig_get_ord = st.get_open_orders
@@ -173,21 +177,27 @@ def run_parity_verification(
         try:
             wh.WAREHOUSE_DIR = wh_dir
             rl.HALT_FLAG_PATH = tmp_dir / "NO_HALT.flag"
+            rl.COOLDOWN_JOURNAL_PATH = tmp_dir / "cooldown_journal.json"
             tr.TRADE_JOURNAL_PATH = tmp_dir / "trade_journal.csv"
             stops_mod.STOP_STATE_PATH = tmp_dir / "stop_state.json"
+            stops_mod.STOPOUT_JOURNAL_PATH = tmp_dir / "stopout_journal.json"
             st.reconcile_stops = lambda pos_df, lim, dry_run=False: []
 
             import price.external_data as ext
             orig_vix = ext.fetch_vix_daily
-            ext.fetch_vix_daily = lambda *a, **kw: pd.DataFrame()
+            cached_vix = ext._read_cached("vix_daily", max_age_hours=None) if (raw_frames is None and not used_synthetic) else None
+            vix_for_replay = cached_vix if cached_vix is not None else pd.DataFrame()
+            ext.fetch_vix_daily = lambda *a, **kw: vix_for_replay
 
-            # Write truncated frames up to eval_dates[-2] (`t-1`) and test at `t` 15:40 ET
-            prev_day = pd.Timestamp(eval_dates[-2])
-            exec_day = pd.Timestamp(eval_dates[-1])
+            # Write truncated frames up to eval_dates[-2] (`t-1`) by normalized session date
+            # (real yfinance daily bars are stamped at 04:00/05:00 UTC = 00:00 ET).
+            prev_day = pd.Timestamp(eval_dates[-2]).normalize()
+            exec_day = pd.Timestamp(eval_dates[-1]).normalize()
             for sym, df in frames.items():
                 part = wh_dir / f"symbol={sym}" / "timeframe=1d"
                 part.mkdir(parents=True, exist_ok=True)
-                trunc = df[pd.to_datetime(df["bar_ts_utc"], utc=True) <= prev_day].copy()
+                bar_dates = pd.to_datetime(df["bar_ts_utc"], utc=True).dt.normalize()
+                trunc = df.loc[bar_dates <= prev_day].copy()
                 trunc.to_parquet(part / "data.parquet", index=False)
 
             # Check A: Un-mocked journal boot + legacy exit exemption + same-pass slot netting
@@ -253,9 +263,8 @@ def run_parity_verification(
             # Copy SPY bars to SPG so legacy SPG has >60 warehouse bars for check_exits
             spg_part = wh_dir / "symbol=SPG" / "timeframe=1d"
             spg_part.mkdir(parents=True, exist_ok=True)
-            spg_bars = frames[BENCHMARK_SYMBOL][
-                pd.to_datetime(frames[BENCHMARK_SYMBOL]["bar_ts_utc"], utc=True) <= prev_day
-            ].copy()
+            spy_dates = pd.to_datetime(frames[BENCHMARK_SYMBOL]["bar_ts_utc"], utc=True).dt.normalize()
+            spg_bars = frames[BENCHMARK_SYMBOL].loc[spy_dates <= prev_day].copy()
             spg_bars["symbol"] = "SPG"
             spg_bars.to_parquet(spg_part / "data.parquet", index=False)
 
@@ -290,8 +299,10 @@ def run_parity_verification(
                 pure_horizon_exits=True,
                 watchdog=WatchdogConfig(loser_stop_fraction=0.1),
             )
+            # 15:00 UTC is in-session before both 13:00 ET (18:00 UTC) early closes
+            # and 16:00 ET (20:00/21:00 UTC) regular closes.
             ref_near_close = datetime(
-                exec_day.year, exec_day.month, exec_day.day, 20, 40, tzinfo=timezone.utc
+                exec_day.year, exec_day.month, exec_day.day, 15, 0, tzinfo=timezone.utc
             )
             boot_signals = scan_strategy_signals(
                 LOCKED_DEPLOYMENT_STRATEGY,
@@ -342,11 +353,12 @@ def run_parity_verification(
 
             compared_days = 0
             for idx in range(1, len(eval_dates)):
-                sig_day = pd.Timestamp(eval_dates[idx - 1])
-                fill_day = pd.Timestamp(eval_dates[idx])
+                sig_day = pd.Timestamp(eval_dates[idx - 1]).normalize()
+                fill_day = pd.Timestamp(eval_dates[idx]).normalize()
                 for sym, df in frames.items():
                     part = wh_dir / f"symbol={sym}" / "timeframe=1d"
-                    trunc = df[pd.to_datetime(df["bar_ts_utc"], utc=True) <= sig_day].copy()
+                    bar_dates = pd.to_datetime(df["bar_ts_utc"], utc=True).dt.normalize()
+                    trunc = df.loc[bar_dates <= sig_day].copy()
                     trunc.to_parquet(part / "data.parquet", index=False)
 
                 # Noon UTC on fill_day is always before NYSE 13:00/16:00 ET close,
@@ -362,7 +374,7 @@ def run_parity_verification(
                     enforce_bar_freshness=True,
                 )
 
-                snap_prev = snapshot_from_panel(panel, sig_day, vix_series=None)
+                snap_prev = snapshot_from_panel(panel, sig_day, vix_series=vix_for_replay)
                 if is_blackout(pd.Timestamp(fill_ref_utc)):
                     snap_prev = st.MarketSnapshot(
                         as_of=snap_prev.as_of,
@@ -402,8 +414,10 @@ def run_parity_verification(
         finally:
             wh.WAREHOUSE_DIR = orig_wh_dir
             rl.HALT_FLAG_PATH = orig_halt
+            rl.COOLDOWN_JOURNAL_PATH = orig_cooldown
             tr.TRADE_JOURNAL_PATH = orig_journal
             stops_mod.STOP_STATE_PATH = orig_stop_path
+            stops_mod.STOPOUT_JOURNAL_PATH = orig_stopout
             st.get_open_positions = orig_get_pos
             tr.get_open_positions = orig_pm_pos
             st.get_open_orders = orig_get_ord
