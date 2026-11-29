@@ -46,6 +46,14 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Set
 
+if __name__ == "__main__":
+    _scripts_dir = str(Path(__file__).resolve().parent)
+    if _scripts_dir not in sys.path:
+        sys.path.insert(0, _scripts_dir)
+    from evaluate_strategies import _ensure_clean_runtime
+
+    _ensure_clean_runtime(Path(__file__).resolve())
+
 import pandas as pd
 
 from price.config import DATA_DIR, is_equity
