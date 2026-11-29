@@ -24,8 +24,7 @@ from typing import Dict, List, Optional
 
 import pandas as pd
 
-from price.discovery import apply_state_bins
-from price.features import compute_price_features
+from price.features import apply_state_bins, attach_cross_asset_states, compute_price_features
 from price.profit_protection import ProfitPolicy
 from price.roi_guards import WatchdogConfig, watchdog_exit_reason
 from price.trading import load_trade_journal
@@ -926,7 +925,6 @@ def check_exits(
 
         cross_fields = _extract_cross_symbols_from_stable(stable)
         if cross_fields:
-            from price.discovery import attach_cross_asset_states
             for cs, fields in cross_fields.items():
                 df_binned = attach_cross_asset_states(
                     df_binned, cs, timeframe, fields, bin_mode=bin_mode

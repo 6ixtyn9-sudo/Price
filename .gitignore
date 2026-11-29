@@ -26,47 +26,23 @@ localdata/warehouse/
 *.log
 
 # ---- Operational state (broker / runtime) ----
-# Excluded by default — most operational files should not be committed.
-localdata/stop_state.json
-localdata/cooldown_journal.json
-localdata/stopout_journal.json
-localdata/HALT_TRADING.flag
-localdata/trade_journal.csv
-localdata/paper_trade_log.csv
-localdata/HALT_TRADING_CRYPTO.flag
-localdata/HALT_TRADING_FUTURES.flag
-
-# Allow intelligence/artifacts (research CSVs/JSONs and curated config)
+# Allow curated equity artifacts, journals, and explicit HALT_TRADING.flag
 !localdata/*.csv
 !localdata/*.json
+!localdata/HALT_TRADING.flag
 !.gitkeep
 
-# ── 2026-07-21: Operational journals committed for durability ──
-# Previously these were cache-only and trades entered/exited within a single
-# scan cycle were lost.  Reversing the exclusion lets the workflow commit
-# step store them in git alongside the research outputs.
+# Durable equity operational journals
 !localdata/trade_journal.csv
-!localdata/trade_journal_crypto.csv
-!localdata/trade_journal_futures.csv
 !localdata/paper_trade_log.csv
-!localdata/paper_trade_log_crypto.csv
-!localdata/paper_trade_log_futures.csv
 !localdata/stop_state.json
-!localdata/stop_state_crypto.json
-!localdata/stop_state_futures.json
 !localdata/stopout_journal.json
-!localdata/stopout_journal_crypto.json
-!localdata/stopout_journal_futures.json
 !localdata/cooldown_journal.json
-!localdata/cooldown_journal_crypto.json
-!localdata/cooldown_journal_futures.json
-
-# HALTs stay untracked (operator-only kill switches, never auto-committed).
 
 # Local self-hosted GitHub Actions runner; never commit
 /actions-runner/
 actions-runner/
 
-# Research shard scratch outputs; merged artifacts are tracked, shards are not.
+# Legacy research scratch outputs
 localdata/research/*/shards/
 localdata/research/shards/

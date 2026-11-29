@@ -32,8 +32,7 @@ import os
 # Backward-compatible hook for tests/older monitor workflows that monkeypatch
 # a live-refresh fetcher. get_current_state intentionally uses warehouse only.
 from price.data_sources import fetch_alpaca_bars  # noqa: F401
-from price.discovery import apply_state_bins, attach_cross_asset_states
-from price.features import compute_price_features
+from price.features import apply_state_bins, attach_cross_asset_states, compute_price_features
 from price.leverage import total_open_notional
 from price.position_manager import ExitPolicy, check_exits, claiming_entry_rows, get_today_realized_pnl
 from price.regime import check_regime, per_slice_regime_verdict, regime_blocks_entry
@@ -47,13 +46,6 @@ from price.validation import parse_slice_combination
 from price.warehouse import load_from_warehouse
 
 
-DEFAULT_MONITORED_SLICES: List[dict] = [
-    {"symbol": "XLF", "timeframe": "1d", "slice_combination": "state_ext=stretched_up + state_slope=flat", "side": "long"},
-    {"symbol": "XLK", "timeframe": "1d", "slice_combination": "cross_TLT_state_slope=uptrend + state_ext=neutral", "side": "long"},
-    {"symbol": "XLK", "timeframe": "1h", "slice_combination": "cross_USO_state_vol=mid_vol + state_ext=stretched_down", "side": "long"},
-    {"symbol": "SPY", "timeframe": "1h", "slice_combination": "state_session=afternoon + state_slope=downtrend", "side": "long"},
-]
-CANDIDATE_LEADERBOARD_PATH = Path(os.getenv("CANDIDATE_LEADERBOARD_PATH", str(DATA_DIR / "candidate_leaderboard.csv")))
 MONITORED_SLICES_PATH = Path(os.getenv("MONITORED_SLICES_PATH", str(DATA_DIR / "monitored_slices.csv")))
 SYMBOL_PATTERN = re.compile(r"^[A-Z0-9][A-Z0-9.\-]{0,14}(/[A-Z0-9][A-Z0-9.\-]{0,14})?$")
 VALID_TIMEFRAMES = {"1d", "1h", "15m"}
@@ -63,47 +55,6 @@ VALID_SIDES = {"long", "short"}
 
 def _valid_symbol_text(value) -> bool:
     return bool(SYMBOL_PATTERN.fullmatch(str(value).strip().upper()))
-
-
-def _load_clean_survivor_monitored_slices() -> Optional[List[dict]]:
-    """Prefer the current clean-survivor leaderboard set when available.
-
-    This keeps the monitor aligned with live_forward_returns.py, which tracks
-    the dynamic clean_survivor* universe rather than the older hardcoded V4
-    slice list.
-    """
-    path = Path(CANDIDATE_LEADERBOARD_PATH)
-    if not path.exists():
-        return None
-    try:
-        lb = pd.read_csv(path)
-    except (pd.errors.EmptyDataError, pd.errors.ParserError):
-        return None
-    if lb.empty or "triage_bucket" not in lb.columns:
-        return None
-
-    clean = lb[lb["triage_bucket"].astype(str).str.startswith("clean_survivor")].copy()
-    if clean.empty:
-        return None
-
-    out = []
-    for _, row in clean.iterrows():
-        side = str(row.get("side", "long") or "long").lower()
-        if side not in ("long", "short"):
-            side = "long"
-        bin_mode = str(row.get("bin_mode", "insample") or "insample").lower()
-        if bin_mode not in ("insample", "rolling"):
-            bin_mode = "insample"
-        out.append(
-            {
-                "symbol": str(row["symbol"]),
-                "timeframe": str(row["timeframe"]),
-                "slice_combination": str(row["slice_combination"]),
-                "side": side,
-                "bin_mode": bin_mode,
-            }
-        )
-    return out or None
 
 # One-bar move above which an UNADJUSTED raw+adjusted close pair is treated as
 # a split/corporate-action artifact (below every 2:1+ split, above every
@@ -233,14 +184,14 @@ def _load_explicit_monitored_slices() -> Optional[List[dict]]:
     except (pd.errors.EmptyDataError, pd.errors.ParserError):
         return None
 
-    if rows.empty:
-        return None
-
     required = {"symbol", "timeframe", "slice_combination"}
     missing = required - set(rows.columns)
     if missing:
         print(f"monitored_slices.csv missing required columns: {sorted(missing)}")
         return None
+
+    if rows.empty:
+        return []
 
     out = []
     for idx, row in rows.iterrows():
@@ -298,19 +249,13 @@ def _load_explicit_monitored_slices() -> Optional[List[dict]]:
         record["bin_mode"] = bin_mode
         out.append(record)
 
-    return out or None
+    return out
 
 
 def get_default_monitored_slices() -> List[dict]:
+    """Return explicitly monitored slices, or [] when absent/empty (fail-closed)."""
     explicit = _load_explicit_monitored_slices()
-    if explicit is not None:
-        return explicit
-    print("monitor: monitored_slices.csv not present; falling back to candidate_leaderboard.csv clean_survivor set.")
-    dynamic = _load_clean_survivor_monitored_slices()
-    if dynamic is not None:
-        return dynamic
-    print("monitor: candidate_leaderboard.csv clean_survivor empty; falling back to hardcoded DEFAULT_MONITORED_SLICES.")
-    return DEFAULT_MONITORED_SLICES
+    return explicit if explicit is not None else []
 
 
 def _drop_incomplete_intraday_rows(df: pd.DataFrame, timeframe: str) -> pd.DataFrame:

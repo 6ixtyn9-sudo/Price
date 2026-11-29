@@ -315,7 +315,7 @@ def test_submit_entry_lane_guard_rejects_futures_lane_equity_before_broker(tmp_p
     )
     assert result["status"] == "rejected"
     assert result["order_id"] is None
-    assert result["error"].startswith("lane_guard: futures lane submits nothing")
+    assert "futures lane is disabled" in result["error"]
 
     journal = pd.read_csv(tmp_path / "trade_journal_futures.csv")
     assert len(journal) == 1
@@ -325,8 +325,7 @@ def test_submit_entry_lane_guard_rejects_futures_lane_equity_before_broker(tmp_p
 
 
 def test_submit_entry_lane_guard_blocks_crypto_lane_equity_before_broker(tmp_path, monkeypatch):
-    """Mirror guard: the crypto lane must never touch equities (its ops
-    files accumulated KLAC/AMAT rows in July via shared-account activity)."""
+    """Mirror guard: the crypto lane is disabled in the equity-only substrate."""
     def _no_client():  # pragma: no cover - must never run
         raise AssertionError("broker client constructed despite lane guard")
 
@@ -338,7 +337,7 @@ def test_submit_entry_lane_guard_blocks_crypto_lane_equity_before_broker(tmp_pat
         timeframe="1d", bin_mode="rolling", exit_horizon=5, stop_atr_mult=2.0, lane="crypto",
     )
     assert result["status"] == "rejected"
-    assert "crypto lane may only submit" in result["error"]
+    assert "crypto lane is disabled" in result["error"]
 
 
 def test_submit_entry_lane_guard_allows_equity_lane_equity_symbol(tmp_path, monkeypatch):
