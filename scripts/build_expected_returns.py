@@ -56,12 +56,6 @@ def main() -> int:
     args = parser.parse_args()
 
     leaderboards = args.leaderboards or [
-        DATA_DIR / "research" / "merged" / "1d" / "candidate_leaderboard_merged.csv",
-        DATA_DIR / "research" / "merged" / "1h" / "candidate_leaderboard_merged.csv",
-        DATA_DIR / "research" / "merged" / "15m" / "candidate_leaderboard_merged.csv",
-        DATA_DIR / "candidate_leaderboard_1d_tiingo_liquid236.csv",
-        DATA_DIR / "candidate_leaderboard_1h_rth_liquid236.csv",
-        DATA_DIR / "candidate_leaderboard_15m_rth_liquid236.csv",
         DATA_DIR / "candidate_leaderboard.csv",
     ]
 

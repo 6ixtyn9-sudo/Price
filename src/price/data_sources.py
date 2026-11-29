@@ -3,13 +3,12 @@ from urllib.parse import quote
 import requests
 import pandas as pd
 from datetime import datetime, timedelta, timezone
-from alpaca.data.historical import StockHistoricalDataClient, CryptoHistoricalDataClient
-from alpaca.data.requests import StockBarsRequest, CryptoBarsRequest
+from alpaca.data.historical import StockHistoricalDataClient
+from alpaca.data.requests import StockBarsRequest
 from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 from alpaca.data.enums import DataFeed
 
-from price.config import ALPACA_API_KEY, ALPACA_SECRET_KEY, TIINGO_API_KEY, is_crypto, is_futures, is_equity
-from price.futures_metadata import provider_symbol_for, yahoo_symbol_for
+from price.config import ALPACA_API_KEY, ALPACA_SECRET_KEY, TIINGO_API_KEY, is_equity
 
 # ---------------------------------------------------------------------------
 # Rate-limit pacing for external APIs
@@ -39,19 +38,11 @@ def _alpaca_pace():
 
 
 def resolve_universal_source(symbol: str, timeframe_str: str) -> str:
-    """Return the source label fetch_universal_bars will try first.
-
-    This is intentionally kept next to the router so operator/logging code
-    cannot drift from the actual data path. It is a first-attempt source: the
-    yfinance daily/hourly route may still fall back to Tiingo or Alpaca if
-    yfinance fails.
-    """
+    """Return the source label fetch_universal_bars will try first."""
     sym = symbol.upper()
-    if is_crypto(sym):
-        return "yfinance_crypto"
-    if is_futures(sym):
-        return "yfinance_futures"
-    if timeframe_str in ("1d", "1h") and is_equity(sym):
+    if not is_equity(sym):
+        raise ValueError(f"Non-equity symbol {sym!r} is unsupported in the equity-only substrate.")
+    if timeframe_str in ("1d", "1h"):
         return "yfinance"
     return "alpaca"
 
@@ -304,127 +295,6 @@ def fetch_tiingo_daily_bars(symbol: str, start_dt: datetime, end_dt: datetime) -
     return df[canonical_cols]
 
 
-def fetch_alpaca_futures_bars(symbol: str, timeframe_str: str, start_dt: datetime, end_dt: datetime) -> pd.DataFrame:
-    """Fetch raw bar data for futures symbols.
-
-    The public research namespace is canonical FUT/* (e.g. FUT/ES). Alpaca's
-    request path still needs the provider/root symbol (ES), while the warehouse
-    should retain the canonical FUT/* symbol to avoid collisions with equities
-    or crypto-like names.
-
-    NOTE: futures remain research-only in this repo. The free-tier/provider
-    data path may return empty for some symbols/timeframes; callers must handle
-    empty frames gracefully.
-    """
-    if not ALPACA_API_KEY or not ALPACA_SECRET_KEY:
-        raise ValueError("Alpaca API credentials missing in environment.")
-
-    client = StockHistoricalDataClient(ALPACA_API_KEY, ALPACA_SECRET_KEY)
-
-    if timeframe_str == "15m":
-        tf = TimeFrame(15, TimeFrameUnit.Minute)
-    elif timeframe_str == "1h":
-        tf = TimeFrame(1, TimeFrameUnit.Hour)
-    elif timeframe_str == "1d":
-        tf = TimeFrame.Day
-    else:
-        raise ValueError(f"Unsupported futures timeframe: {timeframe_str}")
-
-    provider_symbol = provider_symbol_for(symbol)
-    all_dfs = []
-
-    for chunk_start, chunk_end in get_date_chunks(start_dt, end_dt, 90):
-        _alpaca_pace()
-        request_params = StockBarsRequest(
-            symbol_or_symbols=provider_symbol,
-            timeframe=tf,
-            start=chunk_start,
-            end=chunk_end,
-        )
-        retries = 3
-        while retries > 0:
-            try:
-                bars = client.get_stock_bars(request_params)
-                df = bars.df
-                if df is not None and not df.empty:
-                    all_dfs.append(df)
-                break
-            except Exception as e:
-                retries -= 1
-                if "429" in str(e) or "Rate Limit" in str(e):
-                    time.sleep(10)
-                else:
-                    time.sleep(2)
-                if retries == 0:
-                    print(
-                        f"Failed to fetch Alpaca futures bars for {symbol} "
-                        f"({chunk_start} to {chunk_end}): {e}"
-                    )
-                    return pd.DataFrame()
-
-    if not all_dfs:
-        return pd.DataFrame()
-
-    merged_df = pd.concat(all_dfs).sort_index()
-    merged_df = merged_df[~merged_df.index.duplicated(keep='first')]
-    return _normalize_alpaca_df(merged_df, symbol, timeframe_str, source="alpaca_futures")
-
-
-def fetch_crypto_bars(symbol: str, timeframe_str: str, start_dt: datetime, end_dt: datetime) -> pd.DataFrame:
-    """
-    Fetch crypto OHLCV bars from Alpaca Crypto Data API (free tier included).
-    symbol format: 'BTC/USD', 'ETH/USD', etc.
-    """
-    if not ALPACA_API_KEY or not ALPACA_SECRET_KEY:
-        raise ValueError("Alpaca API credentials missing in environment.")
-
-    client = CryptoHistoricalDataClient(ALPACA_API_KEY, ALPACA_SECRET_KEY)
-
-    if timeframe_str == "15m":
-        tf = TimeFrame(15, TimeFrameUnit.Minute)
-    elif timeframe_str == "1h":
-        tf = TimeFrame(1, TimeFrameUnit.Hour)
-    elif timeframe_str == "1d":
-        tf = TimeFrame.Day
-    else:
-        raise ValueError(f"Unsupported crypto timeframe: {timeframe_str}")
-
-    all_dfs = []
-    for chunk_start, chunk_end in get_date_chunks(start_dt, end_dt, 90):
-        _alpaca_pace()
-        request_params = CryptoBarsRequest(
-            symbol_or_symbols=symbol,
-            timeframe=tf,
-            start=chunk_start,
-            end=chunk_end
-        )
-        retries = 3
-        while retries > 0:
-            try:
-                bars = client.get_crypto_bars(request_params)
-                df = bars.df
-                if df is not None and not df.empty:
-                    all_dfs.append(df)
-                break
-            except Exception as e:
-                retries -= 1
-                if "429" in str(e) or "rate" in str(e).lower():
-                    time.sleep(10)
-                else:
-                    time.sleep(2)
-                if retries == 0:
-                    print(f"Failed to fetch crypto bars for {symbol}: {e}")
-                    raise e
-
-    if not all_dfs:
-        return pd.DataFrame()
-
-    merged_df = pd.concat(all_dfs).sort_index()
-    merged_df = merged_df[~merged_df.index.duplicated(keep='first')]
-
-    return _normalize_alpaca_df(merged_df, symbol, timeframe_str, source="alpaca_crypto")
-
-
 def _build_yfinance_canonical(df: pd.DataFrame, symbol: str, timeframe_str: str) -> pd.DataFrame:
     """Shared normalizer for yfinance daily and hourly equity bars.
 
@@ -651,142 +521,18 @@ def fetch_yfinance_hourly_bars(symbol: str, start_dt: datetime, end_dt: datetime
     return result
 
 
-def fetch_yfinance_futures_bars(symbol: str, timeframe_str: str, start_dt: datetime, end_dt: datetime) -> pd.DataFrame:
-    """Fetch continuous futures bars from Yahoo Finance when available.
-
-    Yahoo uses symbols like ES=F, CL=F, GC=F. This is the primary research
-    path for canonical FUT/* symbols because it is free and gives a second
-    provider family beyond Alpaca. Tiingo currently has no wired futures path
-    in this repo, so the robust provider chain for futures is:
-
-      yfinance -> Alpaca fallback
-
-    Timeframe support mirrors Yahoo's practical constraints:
-      1d  : long history
-      1h  : up to ~725 days
-      15m : up to ~60 days
-    """
-    try:
-        import yfinance as yf
-    except ImportError:
-        print("yfinance not installed, skipping Yahoo Finance futures fetch.")
-        return pd.DataFrame()
-
-    yahoo_symbol = yahoo_symbol_for(symbol)
-    if not yahoo_symbol:
-        return pd.DataFrame()
-
-    interval = None
-    if timeframe_str == "1d":
-        interval = None
-    elif timeframe_str == "1h":
-        interval = "1h"
-        min_start = end_dt - timedelta(days=725)
-        if start_dt < min_start:
-            start_dt = min_start
-    elif timeframe_str == "15m":
-        interval = "15m"
-        min_start = end_dt - timedelta(days=59)
-        if start_dt < min_start:
-            start_dt = min_start
-    else:
-        raise ValueError(f"Unsupported futures timeframe: {timeframe_str}")
-
-    start_str = start_dt.strftime("%Y-%m-%d")
-    end_str = end_dt.strftime("%Y-%m-%d")
-
-    yf_kwargs = {"start": start_str, "end": end_str, "auto_adjust": False}
-    if interval is not None:
-        yf_kwargs["interval"] = interval
-    df = _yf_history_with_retry(yahoo_symbol, f"{timeframe_str}:{symbol}(futures)", **yf_kwargs)
-    if df.empty:
-        return pd.DataFrame()
-
-    result = _build_yfinance_canonical(df, symbol, timeframe_str)
-    print(f"yfinance: fetched {len(result)} futures bars for {symbol} ({timeframe_str})")
-    return result
-
-
-def fetch_yfinance_crypto_bars(symbol: str, timeframe_str: str, start_dt: datetime, end_dt: datetime) -> pd.DataFrame:
-    """Fetch crypto bars from Yahoo Finance (BTC-USD, ETH-USD etc) as primary.
-
-    yfinance provides crypto 24/7 without API key: 1d long history, 1h up to ~725d, 15m up to ~60d.
-    This makes crypto similar to futures and equity: yfinance first, Alpaca fallback.
-    Symbol mapping: BTC/USD -> BTC-USD, AAVE/USD -> AAVE-USD.
-    """
-    try:
-        import yfinance as yf
-    except ImportError:
-        print("yfinance not installed, skipping Yahoo Finance crypto fetch.")
-        return pd.DataFrame()
-
-    # yfinance uses dash, not slash: BTC/USD -> BTC-USD
-    yahoo_symbol = symbol.upper().replace("/", "-")
-
-    interval = None
-    if timeframe_str == "1d":
-        interval = None
-    elif timeframe_str == "1h":
-        interval = "1h"
-        min_start = end_dt - timedelta(days=725)
-        if start_dt < min_start:
-            start_dt = min_start
-    elif timeframe_str == "15m":
-        interval = "15m"
-        min_start = end_dt - timedelta(days=59)
-        if start_dt < min_start:
-            start_dt = min_start
-    else:
-        raise ValueError(f"Unsupported crypto timeframe: {timeframe_str}")
-
-    start_str = start_dt.strftime("%Y-%m-%d")
-    end_str = end_dt.strftime("%Y-%m-%d")
-
-    yf_kwargs = {"start": start_str, "end": end_str, "auto_adjust": False}
-    if interval is not None:
-        yf_kwargs["interval"] = interval
-    df = _yf_history_with_retry(yahoo_symbol, f"{timeframe_str}:{symbol}(crypto)", **yf_kwargs)
-    if df.empty:
-        return pd.DataFrame()
-
-    result = _build_yfinance_canonical(df, symbol, timeframe_str)
-    # Override source label to reflect crypto path
-    result["source"] = "yfinance_crypto"
-    print(f"yfinance: fetched {len(result)} crypto bars for {symbol} ({timeframe_str})")
-    return result
-
-
 def fetch_universal_bars(symbol: str, timeframe_str: str, start_dt: datetime, end_dt: datetime) -> pd.DataFrame:
     """
-    Router that picks the correct data source based on asset class:
-      - Crypto: yfinance (BTC-USD etc, no key) -> Alpaca fallback
-      - Futures: yfinance (ES=F etc) -> Alpaca fallback
-      - Equity daily: yfinance → Tiingo → Alpaca raw (last resort)
-      - Equity 1h:   yfinance → Alpaca 15m resample (fallback)
-      - Equity 15m:  Alpaca (yfinance 15m only covers 60 days)
+    Router for US equity & ETF OHLCV bars:
+      - Daily (1d):  yfinance → Tiingo → Alpaca raw (last resort)
+      - Hourly (1h): yfinance → Alpaca 1h fallback
+      - 15m:         Alpaca
     """
     sym = symbol.upper()
-    # Crypto: yfinance primary (BTC-USD etc, no key, 24/7), Alpaca fallback.
-    # Same pattern as futures and equity now – free first, paid second.
-    if is_crypto(sym):
-        yf_df = fetch_yfinance_crypto_bars(sym, timeframe_str, start_dt, end_dt)
-        if not yf_df.empty:
-            return yf_df
-        return fetch_crypto_bars(sym, timeframe_str, start_dt, end_dt)
+    if not is_equity(sym):
+        raise ValueError(f"Non-equity symbol {sym!r} is unsupported in the equity-only substrate.")
 
-    # Futures: Yahoo Finance first (continuous futures symbols like ES=F,
-    # CL=F), then Alpaca fallback. Keep the canonical FUT/* symbol in the
-    # returned frame so warehouse/research identities stay unambiguous.
-    if is_futures(sym):
-        yf_df = fetch_yfinance_futures_bars(sym, timeframe_str, start_dt, end_dt)
-        if not yf_df.empty:
-            return yf_df
-        return fetch_alpaca_futures_bars(sym, timeframe_str, start_dt, end_dt)
-
-    # Equity daily: yfinance primary (no API key, no rate limits, raw+adjusted).
-    # Tiingo as fallback (requires key, rate-limited at ~50/min).
-    # Alpaca daily is last resort (raw/unadjusted, produces impossible jumps).
-    if timeframe_str == "1d" and is_equity(sym):
+    if timeframe_str == "1d":
         yf_df = fetch_yfinance_daily_bars(sym, start_dt, end_dt)
         if not yf_df.empty:
             return yf_df
@@ -799,14 +545,11 @@ def fetch_universal_bars(symbol: str, timeframe_str: str, start_dt: datetime, en
             print(f"yfinance failed for {sym}, no Tiingo key, falling back to raw Alpaca daily (unadjusted!)")
         return fetch_alpaca_bars(sym, timeframe_str, start_dt, end_dt)
 
-    # Equity 1h: yfinance primary (up to 730 days, no resample needed).
-    # Alpaca 1h as fallback (IEX feed, resampled from 15m in capture_bars path).
-    if timeframe_str == "1h" and is_equity(sym):
+    if timeframe_str == "1h":
         yf_df = fetch_yfinance_hourly_bars(sym, start_dt, end_dt)
         if not yf_df.empty:
             return yf_df
         print(f"yfinance 1h failed for {sym}, falling back to Alpaca 1h.")
         return fetch_alpaca_bars(sym, timeframe_str, start_dt, end_dt)
 
-    # Default: Alpaca for everything else (equity 15m, no-key daily)
     return fetch_alpaca_bars(sym, timeframe_str, start_dt, end_dt)
