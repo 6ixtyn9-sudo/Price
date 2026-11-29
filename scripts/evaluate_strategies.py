@@ -342,6 +342,10 @@ def _serialize_result(res) -> dict:
         "out_of_sample": res.out_of_sample_summary.to_dict(),
         "regime_breakdown": res.regime_breakdown,
         "dsr_out_of_sample": res.dsr_out_of_sample,
+        "registered_trials_used": res.registered_trials_used,
+        "effective_trials_used": res.effective_trials_used,
+        "mean_trial_correlation": res.mean_trial_correlation,
+        "fill_haircut_oos_sharpe": res.fill_haircut_oos_sharpe,
         "readiness_verdict": res.readiness_verdict,
         "readiness_reasons": res.readiness_reasons,
         "recent_trades": [asdict(t) for t in res.trades[-15:]],
@@ -381,6 +385,7 @@ def main() -> int:
     loaded = suite["symbols_loaded"]
     bench = suite["benchmark"]
     live_map = suite["live_delayed"]
+    haircut_map = suite["live_delayed_haircut"]
     near_map = suite["near_close"]
     open_map = suite["next_open"]
 
@@ -417,16 +422,26 @@ def main() -> int:
         oos_rows,
     )
 
-    n_trials_label = f"DSR (N={cfg.effective_hypothesis_trials})"
-    print("\nOUT-OF-SAMPLE EXECUTION PARITY, DELAY STRESS & DEPLOYMENT VERDICT (PRIMARY: LIVE-DELAYED)")
-    print("=" * 118)
-    print(
-        f"{'Strategy':<18} {'LiveDel SR':>10} {'SameBar SR':>10} {'NextOpen SR':>11} {'NextOpen Ret':>12} "
-        f"{n_trials_label:>11} {'Verdict':>8}  Gate Notes"
+    sample_live = live_map[LOCKED_DEPLOYMENT_STRATEGY]
+    reg_n = sample_live.registered_trials_used or cfg.effective_hypothesis_trials
+    eff_n = sample_live.effective_trials_used
+    rho_val = sample_live.mean_trial_correlation
+    n_trials_label = f"DSR(Neff={eff_n:.2f})" if eff_n is not None else f"DSR (N={reg_n})"
+    corr_banner = (
+        f" [Registry N={reg_n}, Mean OOS Corr={rho_val:.2f}, Neff={eff_n:.2f}]"
+        if (eff_n is not None and rho_val is not None)
+        else ""
     )
-    print("-" * 118)
+    print(f"\nOUT-OF-SAMPLE EXECUTION PARITY, FILL STRESS & DEPLOYMENT VERDICT (PRIMARY: LIVE-DELAYED){corr_banner}")
+    print("=" * 130)
+    print(
+        f"{'Strategy':<18} {'LiveDel SR':>10} {'FillHairSR':>10} {'SameBar SR':>10} {'NextOpen SR':>11} {'NextOpen Ret':>12} "
+        f"{n_trials_label:>15} {'Verdict':>8}  Gate Notes"
+    )
+    print("-" * 130)
     for name in STRATEGY_NAMES:
         lv = live_map[name]
+        hc = haircut_map[name]
         nr = near_map[name]
         op = open_map[name]
         dsr_str = f"{lv.dsr_out_of_sample:.3f}" if lv.dsr_out_of_sample is not None else "n/a"
@@ -434,10 +449,11 @@ def main() -> int:
         notes = ", ".join(lv.readiness_reasons)
         print(
             f"{tag:<18} {lv.out_of_sample_summary.sharpe:10.2f} "
+            f"{hc.out_of_sample_summary.sharpe:10.2f} "
             f"{nr.out_of_sample_summary.sharpe:10.2f} "
             f"{op.out_of_sample_summary.sharpe:11.2f} "
             f"{_fmt_pct(op.out_of_sample_summary.total_return):>12} "
-            f"{dsr_str:>11} {lv.readiness_verdict:>8}  {notes}"
+            f"{dsr_str:>15} {lv.readiness_verdict:>8}  {notes}"
         )
 
     print("\nMACRO REGIME ATTRIBUTION (REALIZABLE LIVE-DELAYED: ANNUALIZED RETURN / SHARPE / EXPOSURE)")
@@ -464,6 +480,7 @@ def main() -> int:
             "config": asdict(cfg),
             "benchmark": _serialize_result(bench),
             "live_delayed": {k: _serialize_result(v) for k, v in live_map.items()},
+            "live_delayed_haircut": {k: _serialize_result(v) for k, v in haircut_map.items()},
             "near_close": {k: _serialize_result(v) for k, v in near_map.items()},
             "next_open": {k: _serialize_result(v) for k, v in open_map.items()},
         }

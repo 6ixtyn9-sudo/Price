@@ -39,7 +39,14 @@ from price.strategies import (
     snapshot_from_panel,
     strategy_universe,
 )
-from price.validation import deflated_sharpe, probabilistic_sharpe
+from price.validation import (
+    correlated_null_sharpe_dispersion,
+    deflated_sharpe,
+    effective_trials_from_correlations,
+    load_registered_trial_count,
+    mean_pairwise_correlation,
+    probabilistic_sharpe,
+)
 from price.warehouse import load_from_warehouse
 
 TRADING_DAYS_PER_YEAR = 252.0
@@ -66,6 +73,8 @@ class BacktestConfig:
     delayed_entry_premium_cap_bps: float = 100.0
     delayed_adverse_atr_mult: float = 1.0
     delayed_adverse_cap_bps: float = 200.0
+    delayed_fill_probability: float = 1.0
+    delayed_fill_seed: int = 42
     effective_hypothesis_trials: int = 10
     min_cross_trial_sharpe_dispersion: float = 0.015
     missing_bar_liquidation_grace: int = 3
@@ -162,6 +171,10 @@ class BacktestResult:
     out_of_sample_summary: BacktestSummary
     regime_breakdown: Dict[str, dict] = field(default_factory=dict)
     dsr_out_of_sample: Optional[float] = None
+    registered_trials_used: Optional[int] = None
+    effective_trials_used: Optional[float] = None
+    mean_trial_correlation: Optional[float] = None
+    fill_haircut_oos_sharpe: Optional[float] = None
     readiness_verdict: str = "HOLD"
     readiness_reasons: List[str] = field(default_factory=list)
 
@@ -318,6 +331,7 @@ def run_portfolio_backtest(
 
     pending_exits: Dict[str, str] = {}
     pending_entries: List[CandidateEntry] = []
+    fill_rng = np.random.default_rng(int(cfg.delayed_fill_seed))
 
     def _close_lot(lot: OpenLot, raw_px: float, day: pd.Timestamp, reason: str) -> Tuple[float, float]:
         nonlocal cash
@@ -403,6 +417,9 @@ def run_portfolio_backtest(
                         prem_bps = min(prem_bps, cfg.delayed_entry_premium_cap_bps)
                     limit_px = cand.close_adj * (1.0 + prem_bps / 10_000.0)
                     if ref_px > limit_px:
+                        continue
+                if cfg.delayed_fill_probability < 1.0:
+                    if float(fill_rng.random()) > max(0.0, float(cfg.delayed_fill_probability)):
                         continue
 
             cost_frac = _leg_cost_fraction(cand.symbol, cfg)
@@ -497,19 +514,39 @@ def run_portfolio_backtest(
         for sym in list(open_lots.keys()):
             lot = open_lots[sym]
             m = snap.metrics.get(sym)
-            if m is None:
-                lot.missing_bar_streak += 1
-                if (
-                    cfg.missing_bar_liquidation_grace > 0
-                    and lot.missing_bar_streak >= cfg.missing_bar_liquidation_grace
-                ):
-                    liq_px = lot.last_known_close if lot.last_known_close > 0 else lot.entry_price
-                    proceeds, _ = _close_lot(lot, liq_px, day, "stale_or_delisted_symbol")
-                    traded_today += proceeds
-                    del open_lots[sym]
-                continue
+            if cfg.execution_timing == "live_delayed":
+                # Causal parity with live 15:40 ET scan: only completed `t-1` (`prev_snap`)
+                # bars are observable in the warehouse when deciding stale-symbol liquidation.
+                if prev_snap is not None:
+                    if sym not in prev_snap.metrics:
+                        lot.missing_bar_streak += 1
+                        if (
+                            cfg.missing_bar_liquidation_grace > 0
+                            and lot.missing_bar_streak >= cfg.missing_bar_liquidation_grace
+                        ):
+                            liq_px = lot.last_known_close if lot.last_known_close > 0 else lot.entry_price
+                            proceeds, _ = _close_lot(lot, liq_px, day, "stale_or_delisted_symbol")
+                            traded_today += proceeds
+                            del open_lots[sym]
+                            continue
+                    else:
+                        lot.missing_bar_streak = 0
+                if m is None:
+                    continue
+            else:
+                if m is None:
+                    lot.missing_bar_streak += 1
+                    if (
+                        cfg.missing_bar_liquidation_grace > 0
+                        and lot.missing_bar_streak >= cfg.missing_bar_liquidation_grace
+                    ):
+                        liq_px = lot.last_known_close if lot.last_known_close > 0 else lot.entry_price
+                        proceeds, _ = _close_lot(lot, liq_px, day, "stale_or_delisted_symbol")
+                        traded_today += proceeds
+                        del open_lots[sym]
+                    continue
+                lot.missing_bar_streak = 0
 
-            lot.missing_bar_streak = 0
             lot.last_known_close = float(m.close_adj)
 
             # Only check intrabar stop on bars strictly after entry (or same day if entered at open)
@@ -751,21 +788,30 @@ def _attach_dsr_and_readiness(
     next_open_results: Dict[str, BacktestResult],
     benchmark: BacktestResult,
     config: Optional[BacktestConfig] = None,
+    haircut_results: Optional[Dict[str, BacktestResult]] = None,
 ) -> None:
-    """Compute cross-strategy DSR (`N=10` hypothesis budget) and pre-registered readiness verdicts."""
+    """Compute correlation-clustered `N_eff` DSR against `trial_registry.yaml` and readiness verdicts."""
     cfg = config or BacktestConfig()
-    n_trials = max(int(cfg.effective_hypothesis_trials), len(STRATEGY_NAMES))
+    n_trials = load_registered_trial_count(
+        fallback_count=max(int(cfg.effective_hypothesis_trials), len(STRATEGY_NAMES))
+    )
 
     daily_oos_sharpes: Dict[str, Tuple[float, int, float, float]] = {}
+    oos_return_map: Dict[str, pd.Series] = {}
     for name, res in primary_results.items():
         curve = res.equity_curve
         if len(curve) < 10:
             continue
         split_idx = max(2, min(len(curve) - 2, int(round(len(curve) * cfg.oos_split_fraction))))
-        oos_r = curve.iloc[split_idx:]["daily_ret"].to_numpy(dtype=float)
+        oos_frame = curve.iloc[split_idx:]
+        oos_r = oos_frame["daily_ret"].to_numpy(dtype=float)
         oos_r = oos_r[np.isfinite(oos_r)]
         if len(oos_r) < 10:
             continue
+        oos_return_map[name] = pd.Series(
+            oos_frame["daily_ret"].to_numpy(dtype=float),
+            index=pd.to_datetime(oos_frame["date"], utc=True).dt.normalize(),
+        )
         std_r = float(np.std(oos_r, ddof=1))
         if std_r <= 1e-12:
             daily_oos_sharpes[name] = (0.0, len(oos_r), 0.0, 3.0)
@@ -779,20 +825,40 @@ def _attach_dsr_and_readiness(
             float(np.mean(z ** 4)),
         )
 
+    if len(oos_return_map) >= 2:
+        oos_ret_df = pd.DataFrame(oos_return_map).dropna(how="all")
+        corr_df = oos_ret_df.corr().fillna(0.0)
+        corr_mat = corr_df.to_numpy(dtype=float)
+        np.fill_diagonal(corr_mat, 1.0)
+        rho_bar = mean_pairwise_correlation(corr_mat)
+        effective_n = effective_trials_from_correlations(corr_mat, n_trials=n_trials)
+    else:
+        rho_bar = 0.0
+        effective_n = float(n_trials)
+
     trial_srs = [vals[0] for vals in daily_oos_sharpes.values()]
     bench_oos_dd = benchmark.out_of_sample_summary.max_drawdown
 
     for name, res in primary_results.items():
+        res.registered_trials_used = n_trials
+        res.effective_trials_used = round(effective_n, 3)
+        res.mean_trial_correlation = round(rho_bar, 4)
+        if haircut_results and name in haircut_results:
+            res.fill_haircut_oos_sharpe = round(haircut_results[name].out_of_sample_summary.sharpe, 4)
+
         if name in daily_oos_sharpes and trial_srs:
             obs_sr, n_obs, skew, kurt = daily_oos_sharpes[name]
-            dispersion_floor = max(
-                float(cfg.min_cross_trial_sharpe_dispersion),
-                0.5 / math.sqrt(max(n_obs, 1)),
-            )
+            theo_null_disp = correlated_null_sharpe_dispersion(n_obs, mean_correlation=rho_bar)
+            dispersion_floor = max(float(cfg.min_cross_trial_sharpe_dispersion), theo_null_disp)
+            # When historical registry entries lack daily OOS curves (`len(trial_srs) < n_trials`),
+            # use the correlated theoretical null dispersion `sqrt((1 - rho_bar) / T)` rather than
+            # extrapolating a small-sample cross-strategy dispersion across all `n_trials`.
+            sharpe_pool = trial_srs if len(trial_srs) >= n_trials else []
             res.dsr_out_of_sample = round(
                 deflated_sharpe(
-                    trial_sharpes=trial_srs,
+                    trial_sharpes=sharpe_pool,
                     n_trials=n_trials,
+                    effective_n_trials=effective_n,
                     observed_sr=obs_sr,
                     n_obs=n_obs,
                     skewness=skew,
@@ -842,7 +908,7 @@ def evaluate_strategy_suite(
     params: Optional[StrategyParameters] = None,
     vix_series: Optional[pd.DataFrame] = None,
 ) -> Dict[str, object]:
-    """Evaluate strategies + SPY benchmark under realizable `live_delayed`, idealized `near_close`, and `next_open`."""
+    """Evaluate strategies + SPY benchmark under realizable `live_delayed`, fill-haircut stress, `near_close`, and `next_open`."""
     cfg = config or BacktestConfig()
     p = params or StrategyParameters()
 
@@ -851,18 +917,23 @@ def evaluate_strategy_suite(
         raw_frames = load_frames_from_warehouse(all_syms)
 
     panel = build_symbol_panel(raw_frames, params=p)
-    live_cfg = BacktestConfig(**{**asdict(cfg), "execution_timing": "live_delayed"})
+    live_cfg = BacktestConfig(**{**asdict(cfg), "execution_timing": "live_delayed", "delayed_fill_probability": 1.0})
+    haircut_cfg = BacktestConfig(**{**asdict(cfg), "execution_timing": "live_delayed", "delayed_fill_probability": 0.90})
     near_cfg = BacktestConfig(**{**asdict(cfg), "execution_timing": "near_close"})
     open_cfg = BacktestConfig(**{**asdict(cfg), "execution_timing": "next_open"})
 
     benchmark = run_benchmark_backtest(raw_frames, config=live_cfg, params=p, panel=panel)
     live_results: Dict[str, BacktestResult] = {}
+    haircut_results: Dict[str, BacktestResult] = {}
     near_results: Dict[str, BacktestResult] = {}
     open_results: Dict[str, BacktestResult] = {}
 
     for name in STRATEGY_NAMES:
         live_results[name] = run_portfolio_backtest(
             name, raw_frames, config=live_cfg, params=p, vix_series=vix_series, panel=panel
+        )
+        haircut_results[name] = run_portfolio_backtest(
+            name, raw_frames, config=haircut_cfg, params=p, vix_series=vix_series, panel=panel
         )
         near_results[name] = run_portfolio_backtest(
             name, raw_frames, config=near_cfg, params=p, vix_series=vix_series, panel=panel
@@ -871,12 +942,15 @@ def evaluate_strategy_suite(
             name, raw_frames, config=open_cfg, params=p, vix_series=vix_series, panel=panel
         )
 
-    _attach_dsr_and_readiness(live_results, open_results, benchmark, config=live_cfg)
+    _attach_dsr_and_readiness(
+        live_results, open_results, benchmark, config=live_cfg, haircut_results=haircut_results
+    )
     _attach_dsr_and_readiness(near_results, open_results, benchmark, config=near_cfg)
 
     return {
         "benchmark": benchmark,
         "live_delayed": live_results,
+        "live_delayed_haircut": haircut_results,
         "near_close": near_results,
         "next_open": open_results,
         "symbols_loaded": sorted(panel.keys()),
