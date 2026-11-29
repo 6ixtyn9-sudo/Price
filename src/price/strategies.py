@@ -429,12 +429,19 @@ def snapshot_from_panel(
 
     vix_close: Optional[float] = None
     vix_sma: Optional[float] = None
-    if vix_series is not None and not vix_series.empty and "vix_close" in vix_series.columns:
-        elig = vix_series[vix_series["bar_ts_utc"] <= day_norm + pd.Timedelta(hours=23, minutes=59)]
-        if not elig.empty:
-            vix_close = float(elig["vix_close"].iloc[-1])
-            if len(elig) >= 20:
-                vix_sma = float(elig["vix_close"].iloc[-20:].mean())
+    if vix_series is not None and not vix_series.empty and "bar_ts_utc" in vix_series.columns:
+        vix_col = (
+            "vix_close"
+            if "vix_close" in vix_series.columns
+            else ("close_adj" if "close_adj" in vix_series.columns else None)
+        )
+        if vix_col is not None:
+            vix_ts = pd.to_datetime(vix_series["bar_ts_utc"], utc=True, errors="coerce")
+            elig = vix_series.loc[vix_ts <= day_norm + pd.Timedelta(hours=23, minutes=59)]
+            if not elig.empty:
+                vix_close = float(elig[vix_col].iloc[-1])
+                if len(elig) >= 20:
+                    vix_sma = float(elig[vix_col].iloc[-20:].mean())
 
     return MarketSnapshot(
         as_of=day_norm,

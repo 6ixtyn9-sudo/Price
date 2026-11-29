@@ -299,3 +299,34 @@ def test_end_to_end_live_parity_harness_passes():
     report = run_parity_verification(raw_frames=frames, replay_sessions=18)
     assert report["ok"] is True, f"Parity mismatches: {report['mismatches']}"
     assert report["mismatches"] == []
+
+
+def test_snapshot_reads_vix_close_adj_and_parity_handles_ny_midnight_and_early_close():
+    import pandas_market_calendars as mcal
+    from price.strategies import build_symbol_panel, snapshot_from_panel
+    from verify_live_parity import build_synthetic_parity_frames, run_parity_verification
+
+    # Build frames ending specifically on Black Friday early-close 2026-11-27 with 04:00/05:00 UTC stamps
+    nyse = mcal.get_calendar("NYSE")
+    sched = nyse.schedule(start_date="2025-10-01", end_date="2026-11-27")
+    ny_dates = pd.DatetimeIndex(sched.index).tz_localize("America/New_York").tz_convert("UTC")
+
+    base_frames = build_synthetic_parity_frames(total_sessions=len(ny_dates))
+    for sym, df in base_frames.items():
+        df["bar_ts_utc"] = ny_dates
+
+    report = run_parity_verification(raw_frames=base_frames, replay_sessions=25)
+    assert report["ok"] is True, f"NY-midnight / early-close parity failed: {report['mismatches']}"
+
+    # Verify snapshot_from_panel reads `close_adj` schema emitted by `fetch_vix_daily`
+    panel = build_symbol_panel(base_frames)
+    vix_df = pd.DataFrame(
+        {
+            "bar_ts_utc": ny_dates.normalize() + pd.Timedelta(hours=21),
+            "close_adj": np.linspace(15.0, 35.0, len(ny_dates)),
+        }
+    )
+    snap = snapshot_from_panel(panel, ny_dates[-1], vix_series=vix_df)
+    assert snap.vix_close == pytest.approx(35.0)
+    assert snap.vix_sma is not None and snap.vix_sma > 20.0
+
