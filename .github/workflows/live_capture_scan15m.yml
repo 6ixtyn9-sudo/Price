@@ -2,18 +2,13 @@ name: Live Capture Equities (15m Scan)
 
 # Scan-only companion to the hourly full capture. Runs paper_trade.py +
 # live_forward_returns.py against the warehouse that the hourly live-capture
-# refreshed, at a 15-minute cadence so 15m slices are evaluated promptly
-# WITHOUT re-capturing data (avoids Alpaca/Tiingo rate-limit pressure). The
-# hourly live_capture_equities.yml owns capture; this workflow only scans.
+# refreshed, without re-capturing data (avoids Alpaca/Tiingo rate-limit
+# pressure). The hourly live_capture_equities.yml owns capture.
 
 on:
   workflow_dispatch:
 
 concurrency:
-  # Shared with the hourly live-capture so the scan and the capture never run
-  # simultaneously (both write + push the same localdata CSVs to main). With
-  # cancel-in-progress: false, a scan that dispatches while a capture is running
-  # QUEUES behind it and runs after -- no git-push conflict, no lost scan.
   group: live-capture
   cancel-in-progress: false
 
@@ -86,21 +81,12 @@ jobs:
             exit 1
           fi
 
-      # Scan against the warehouse restored from the hourly capture's cache.
-      # No capture_bars here -- data freshness is owned by the hourly workflow.
-
       - name: Run paper trade (scan-only)
         env:
           ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
           ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
           TIINGO_API_KEY: ${{ secrets.TIINGO_API_KEY }}
         run: |
-          # ROI pass (2026-10): 1h shorts pool-gated (negative live
-          # expectancy); shadow-demoted slices blocked; tail watchdog
-          # force-exits non-winners at 3x horizon / -2R / 45d no-context.
-          # --equal-notional freezes conviction sizing: calibration on
-          # realized data is unproven (see scripts/calibration_report.py).
-          # Remove it only when that report verdicts 'calibrated'.
           python scripts/paper_trade.py \
             --max-notional 2500 --max-open 20 --max-daily-loss 500 \
             --cooldown-seconds 3600 --auto-sizing-equity --risk-fraction 0.005 \
@@ -116,8 +102,8 @@ jobs:
             --max-giveback-r 1.0 \
             --pure-horizon-exits \
             --regime-filter \
-            --block-short-timeframes 1h \
-            --block-long-timeframes 1d \
+            --block-short-timeframes 1h,15m \
+            --block-long-timeframes 1d,15m \
             --shadow-gate \
             --watchdog-horizon-multiple 3 \
             --watchdog-hard-loss-r 2 \
