@@ -1,0 +1,87 @@
+# Pre-Registered Hypothesis & Strategy Trial Registry (`Price`)
+# Note: Formatted as JSON-compatible YAML 1.2 so stdlib `json` parses it with zero extra dependencies.
+# Governance rule: Every new strategy, parameter grid point, blackout rule, or sizing overlay
+# evaluated on warehouse bars MUST be appended to `trials` BEFORE running `evaluate_strategies.py`.
+{
+  "schema_revision": "initial",
+  "locked_deployment_candidate": "etf_momentum",
+  "frozen_baseline_commit": "96229b957fbafd602207b06b8f020e599780d7db",
+  "governance_policy": {
+    "append_before_evaluation": true,
+    "forbid_post_hoc_deletion": true,
+    "oos_window_status": "observed_once_frozen_for_signal_mechanics",
+    "next_clean_oos_source": "forward_alpaca_paper_sessions"
+  },
+  "trials": [
+    {
+      "id": "etf_momentum",
+      "category": "daily_etf_strategy",
+      "status": "locked_candidate",
+      "has_daily_oos_curve": true,
+      "description": "Cross-sectional multi-horizon skip-month ETF momentum with macro regime & VIX filter"
+    },
+    {
+      "id": "dual_sleeve",
+      "category": "daily_etf_strategy",
+      "status": "active_benchmark",
+      "has_daily_oos_curve": true,
+      "description": "Combined ETF trend-momentum and oversold pullback sleeve"
+    },
+    {
+      "id": "hierarchical",
+      "category": "daily_single_stock_strategy",
+      "status": "retired_survivorship_bias",
+      "has_daily_oos_curve": true,
+      "description": "Top-down sector-leader single-stock pullback (retired from live trading)"
+    },
+    {
+      "id": "monitored_daily_long_pool",
+      "category": "legacy_slice_discovery",
+      "status": "historical_discarded",
+      "has_daily_oos_curve": false,
+      "description": "Discovered daily state-bin long slice book (pool-gated after negative live expectancy)"
+    },
+    {
+      "id": "monitored_hourly_slice_pool",
+      "category": "legacy_slice_discovery",
+      "status": "historical_discarded",
+      "has_daily_oos_curve": false,
+      "description": "Discovered hourly cross-asset state-bin slice book"
+    },
+    {
+      "id": "monitored_intraday_fifteen_min_pool",
+      "category": "legacy_slice_discovery",
+      "status": "historical_discarded",
+      "has_daily_oos_curve": false,
+      "description": "Intraday equity fifteen-minute mean-reversion slices (retired after runner/spread bleed)"
+    },
+    {
+      "id": "legacy_profit_lock_and_giveback_overlay",
+      "category": "exit_overlay",
+      "status": "historical_discarded",
+      "has_daily_oos_curve": false,
+      "description": "Intraday profit-protection and giveback exit overlay removed from strategy lots for parity"
+    },
+    {
+      "id": "legacy_tail_watchdog_overlay",
+      "category": "exit_overlay",
+      "status": "historical_discarded",
+      "has_daily_oos_curve": false,
+      "description": "Hard-loss and horizon-multiple tail watchdog overlay isolated to legacy non-strategy lots"
+    },
+    {
+      "id": "legacy_adaptive_trail_variant",
+      "category": "stop_parameterization",
+      "status": "historical_discarded",
+      "has_daily_oos_curve": false,
+      "description": "Adaptive chandelier trail multiplier variant disabled in favor of fixed ATR stop parity"
+    },
+    {
+      "id": "execution_timing_same_bar_vs_next_open_study",
+      "category": "execution_assumption",
+      "status": "historical_diagnostic",
+      "has_daily_oos_curve": false,
+      "description": "Pre-remediation same-bar close vs next-open execution comparison superseded by live_delayed"
+    }
+  ]
+}
