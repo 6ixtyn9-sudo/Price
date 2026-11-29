@@ -38,7 +38,7 @@ COOLDOWN_JOURNAL_PATH = _resolve_data_path("COOLDOWN_JOURNAL_PATH", "cooldown_jo
 # every bar (or every session) and therefore do NOT define a durable
 # correlation between two positions. Mirrors position_manager.TRANSIENT_FIELDS
 # so the exit policy and the allocation gate agree on what "stable" means.
-TRANSIENT_RISK_FIELDS: set = {"state_session", "state_dow", "state_month"}
+TRANSIENT_RISK_FIELDS: set = {"state_session", "state_dow", "state_month", "strategy", "sleeve"}
 
 
 @dataclass

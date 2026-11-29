@@ -1,0 +1,125 @@
+"""Tests for the event-driven daily portfolio backtester and evaluation suite."""
+
+import json
+import numpy as np
+import pandas as pd
+
+from price.backtest import (
+    BacktestConfig,
+    evaluate_strategy_suite,
+    run_benchmark_backtest,
+    run_portfolio_backtest,
+)
+from price.strategies import STRATEGY_NAMES
+
+
+def _synthetic_multi_regime_universe(n_days: int = 560) -> dict:
+    """Construct a deterministic bull -> bear -> bull multi-asset daily market."""
+    rng = np.random.default_rng(11)
+    dates = pd.bdate_range("2022-01-03", periods=n_days, tz="UTC")
+
+    # SPY: bull (0..260), bear (260..390), bull (390..560)
+    spy_rets = np.concatenate(
+        [
+            rng.normal(0.0009, 0.008, 260),
+            rng.normal(-0.0016, 0.012, 130),
+            rng.normal(0.0011, 0.008, n_days - 390),
+        ]
+    )
+    # GLD trends up during the equity bear window
+    gld_rets = np.concatenate(
+        [
+            rng.normal(0.0003, 0.006, 260),
+            rng.normal(0.0013, 0.007, 130),
+            rng.normal(0.0004, 0.006, n_days - 390),
+        ]
+    )
+
+    specs = {
+        "SPY": spy_rets,
+        "GLD": gld_rets,
+        "IEF": rng.normal(0.0002, 0.004, n_days),
+        "XLK": spy_rets * 1.25 + rng.normal(0.0002, 0.005, n_days),
+        "XLF": spy_rets * 1.05 + rng.normal(0.0001, 0.005, n_days),
+        "XLI": spy_rets * 1.10 + rng.normal(0.0001, 0.005, n_days),
+        "XLV": spy_rets * 0.80 + rng.normal(0.0001, 0.004, n_days),
+        "XLE": spy_rets * 0.90 + rng.normal(0.0, 0.008, n_days),
+        "AAPL": spy_rets * 1.30 + rng.normal(0.0003, 0.009, n_days),
+        "MSFT": spy_rets * 1.20 + rng.normal(0.0003, 0.008, n_days),
+        "JPM": spy_rets * 1.10 + rng.normal(0.0002, 0.008, n_days),
+    }
+
+    frames = {}
+    for sym, r in specs.items():
+        close = 100.0 * np.cumprod(1.0 + r)
+        frames[sym] = pd.DataFrame(
+            {
+                "symbol": sym,
+                "timeframe": "1d",
+                "bar_ts_utc": dates,
+                "open_adj": close * 0.999,
+                "high_adj": close * 1.008,
+                "low_adj": close * 0.992,
+                "close_adj": close,
+                "volume_raw": 1_500_000,
+            }
+        )
+    return frames
+
+
+def test_portfolio_backtest_runs_near_close_and_next_open_with_stops_and_costs():
+    frames = _synthetic_multi_regime_universe()
+    cfg_close = BacktestConfig(initial_equity=100_000.0, execution_timing="near_close")
+    cfg_open = BacktestConfig(initial_equity=100_000.0, execution_timing="next_open")
+
+    res_close = run_portfolio_backtest("dual_sleeve", frames, config=cfg_close)
+    res_open = run_portfolio_backtest("dual_sleeve", frames, config=cfg_open)
+    bench = run_benchmark_backtest(frames, config=cfg_close)
+
+    assert len(res_close.equity_curve) == len(bench.equity_curve)
+    assert res_close.full_summary.days > 300
+    assert res_close.full_summary.trade_count > 0
+    assert res_open.full_summary.days == res_close.full_summary.days
+    # Bear protection should yield lower max drawdown than unhedged SPY buy-and-hold
+    assert res_close.full_summary.max_drawdown < bench.full_summary.max_drawdown
+
+
+def test_evaluate_strategy_suite_attaches_dsr_and_regime_breakdown():
+    frames = _synthetic_multi_regime_universe()
+    suite = evaluate_strategy_suite(raw_frames=frames)
+
+    assert set(suite["near_close"].keys()) == set(STRATEGY_NAMES)
+    assert set(suite["next_open"].keys()) == set(STRATEGY_NAMES)
+    for name in STRATEGY_NAMES:
+        res = suite["near_close"][name]
+        assert res.dsr_out_of_sample is not None
+        assert 0.0 <= res.dsr_out_of_sample <= 1.0
+        assert res.readiness_verdict in ("PASS", "HOLD")
+        assert set(res.regime_breakdown.keys()) == {"bull", "neutral", "bear"}
+
+
+def test_evaluate_strategies_cli_writes_json_report(tmp_path, monkeypatch):
+    import sys
+    import evaluate_strategies as cli
+    import price.warehouse as wh
+
+    wh_dir = tmp_path / "wh"
+    monkeypatch.setattr(wh, "WAREHOUSE_DIR", wh_dir)
+    frames = _synthetic_multi_regime_universe()
+    for sym, df in frames.items():
+        part = wh_dir / f"symbol={sym}" / "timeframe=1d"
+        part.mkdir(parents=True, exist_ok=True)
+        df.to_parquet(part / "data.parquet", index=False)
+
+    out_json = tmp_path / "strategy_eval.json"
+    monkeypatch.setattr(cli, "fetch_vix_daily", lambda: pd.DataFrame())
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["evaluate_strategies.py", "--json-out", str(out_json)],
+    )
+    rc = cli.main()
+    assert rc == 0
+    payload = json.loads(out_json.read_text())
+    assert "benchmark" in payload
+    assert set(payload["near_close"].keys()) == set(STRATEGY_NAMES)

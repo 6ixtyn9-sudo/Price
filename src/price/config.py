@@ -58,7 +58,11 @@ except (ValueError, TypeError):
 
 ETF_SYMBOLS = [
     "SPY", "QQQ", "IWM", "DIA", "GLD",
-    "TLT", "USO", "XLK", "XLF", "XLE",
+    "IEF", "TLT", "USO", "XLK", "XLF",
+    "XLE", "XLI", "XLV", "XLY", "XLP",
+    "XLU", "XLRE", "XLC", "XME", "XOP",
+    "XRT", "SMH", "SOXX", "IYT", "IYR",
+    "IBB", "XBI", "KRE", "KBE",
 ]
 
 

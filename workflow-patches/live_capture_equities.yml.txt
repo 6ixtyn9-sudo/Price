@@ -3,10 +3,24 @@ name: Live Capture Equities
 on:
   workflow_dispatch:
     inputs:
+      strategy:
+        description: "Strategy engine to run"
+        required: false
+        default: "dual_sleeve"
+        type: choice
+        options:
+          - dual_sleeve
+          - etf_momentum
+          - hierarchical
+          - monitored
+      near_close_minutes:
+        description: "Final minutes before NYSE close allowed for daily entries/rebalances"
+        required: false
+        default: "25"
       live_symbols:
         description: "Symbols to capture (space-separated)"
         required: false
-        default: "SPY QQQ IWM DIA GLD TLT USO XLK XLF XLE XLI XLV XLY XLP XLU XLRE XLC XME XOP XRT SMH SOXX IYT IYR IBB XBI KRE KBE AAPL MSFT NVDA GOOGL AMZN META TSLA JPM V JNJ WMT PG MA HD UNH CVX ABBV LLY MRK PEP KO BAC AVGO COST MCD TMO CSX CRM ACN ABT LIN DHR NKE TXN INTC AMD QCOM NFLX ORCL PFE DIS CMCSA VZ ADBE"
+        default: "SPY QQQ IWM DIA GLD IEF TLT USO XLK XLF XLE XLI XLV XLY XLP XLU XLRE XLC XME XOP XRT SMH SOXX IYT IYR IBB XBI KRE KBE AAPL MSFT NVDA GOOGL AMZN META TSLA JPM V JNJ WMT PG MA HD UNH CVX ABBV LLY MRK PEP KO BAC AVGO COST MCD TMO CSX CRM ACN ABT LIN DHR NKE TXN INTC AMD QCOM NFLX ORCL PFE DIS CMCSA VZ ADBE KLAC LRCX AMAT GS CAT GE HON"
 
 concurrency:
   group: live-capture
@@ -92,46 +106,26 @@ jobs:
           python scripts/capture_bars.py --symbols $SYMBOLS --timeframes 1d --days 1825 --skip-postprocess
           python scripts/capture_bars.py --symbols $SYMBOLS --timeframes 15m --days 365
 
-      - name: Run paper trade (stops/exits + monitored book)
+      - name: Run daily strategy and stop/exit management
         env:
           ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
           ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
           TIINGO_API_KEY: ${{ secrets.TIINGO_API_KEY }}
         run: |
           python scripts/paper_trade.py \
-            --max-notional 2500 --max-open 20 --max-daily-loss 500 \
+            --strategy "${{ inputs.strategy || 'dual_sleeve' }}" \
+            --near-close-minutes "${{ inputs.near_close_minutes || '25' }}" \
+            --max-notional 20000 --max-open 5 --max-daily-loss 1000 \
             --cooldown-seconds 3600 --auto-sizing-equity --risk-fraction 0.005 \
-            --max-per-group 3 \
-            --max-per-sector 4 \
+            --max-per-group 2 \
+            --max-per-sector 2 \
             --trail-atr-mult 3.0 --breakeven-trigger-r 1.0 --trail-adaptive \
             --max-aggregate-risk-pct 0.03 --whipsaw-limit 2 \
-            --cost-spread-bps 1.5 --cost-slippage-bps 5.0 --allow-shorts \
-            --take-profit-r 3.0 \
-            --eod-profit-lock-r 0.75 \
-            --eod-lock-minutes 45 \
-            --giveback-trigger-r 2.0 \
-            --max-giveback-r 1.0 \
-            --pure-horizon-exits \
-            --regime-filter \
-            --block-short-timeframes 1h,15m \
-            --block-long-timeframes 1d,15m \
-            --shadow-gate \
+            --cost-spread-bps 1.5 --cost-slippage-bps 3.5 \
             --watchdog-horizon-multiple 3 \
             --watchdog-hard-loss-r 2 \
             --watchdog-loser-stop-fraction 0.5 \
-            --watchdog-no-context-days 45 \
-            --equal-notional
-
-      - name: Run live forward-return capture
-        env:
-          ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
-          ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
-          TIINGO_API_KEY: ${{ secrets.TIINGO_API_KEY }}
-        run: |
-          python scripts/live_forward_returns.py --universe-source monitored
-
-      - name: Update shadow demotion ledger
-        run: python scripts/shadow_gate.py
+            --watchdog-no-context-days 45
 
       - name: ROI watchdog audit (unmatched lots)
         continue-on-error: true
@@ -182,12 +176,6 @@ jobs:
           python scripts/delta_spike_guard.py
 
           files=(
-            localdata/live_forward_returns.csv
-            localdata/monitored_edge_metrics.csv
-            localdata/monitored_slices.csv
-            localdata/shadow_demoted_slices.csv
-            localdata/shadow_gate_state.json
-            localdata/shadow_gate_report.json
             localdata/trade_journal.csv
             localdata/paper_trade_log.csv
             localdata/stop_state.json
