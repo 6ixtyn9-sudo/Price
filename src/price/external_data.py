@@ -33,7 +33,7 @@ def _read_cached(name: str, max_age_hours: Optional[float]) -> Optional[pd.DataF
         if age_h > max_age_hours:
             return None
     try:
-        return pd.read_parquet(p)
+        return pd.read_parquet(p, use_threads=False)
     except Exception:
         return None
 

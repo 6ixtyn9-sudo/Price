@@ -6,45 +6,224 @@ target execution window) and `next_open` (1-day execution delay stress test),
 reporting full-sample, out-of-sample, regime-stratified, and Deflated Sharpe
 Ratio (`N=3` hypothesis family) diagnostics.
 
+Includes a stdlib-only startup guard that detects native C-extension ABI mismatches
+(such as global Codespaces NumPy/Pandas/PyArrow binary conflicts causing SIGSEGV)
+and automatically switches to or builds an isolated `.venv` from `requirements.lock`.
+
 Usage:
     PYTHONPATH=src python3 scripts/evaluate_strategies.py
     PYTHONPATH=src python3 scripts/evaluate_strategies.py --ingest-missing --days 1825
     PYTHONPATH=src python3 scripts/evaluate_strategies.py --json-out localdata/strategy_evaluation.json
 """
 
+from __future__ import annotations
+
 import argparse
 from dataclasses import asdict
+import faulthandler
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+for _thread_var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ.setdefault(_thread_var, "1")
+os.environ.setdefault("ARROW_IO_THREADS", "2")
+sys.modules.setdefault("bottleneck", None)
+sys.modules.setdefault("numexpr", None)
+try:
+    faulthandler.enable()
+except Exception:  # noqa: BLE001
+    pass
 
-from price.backtest import BacktestConfig, BacktestResult, evaluate_strategy_suite
-from price.external_data import fetch_vix_daily
-from price.strategies import BENCHMARK_SYMBOL, STRATEGY_NAMES, strategy_universe
-from price.warehouse import load_from_warehouse
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SRC_DIR = REPO_ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+# Exposed at module scope so tests can monkeypatch `fetch_vix_daily`.
+fetch_vix_daily = None
+
+_NATIVE_PROBE_SNIPPET = (
+    "import os, sys, tempfile\n"
+    "sys.modules['bottleneck'] = None\n"
+    "sys.modules['numexpr'] = None\n"
+    "import numpy as np, pandas as pd, pyarrow.parquet, yfinance\n"
+    "s = pd.Series(np.arange(12, dtype=float)).rolling(3).mean()\n"
+    "with tempfile.NamedTemporaryFile(suffix='.parquet') as fh:\n"
+    "    pd.DataFrame({'x': s}).to_parquet(fh.name, index=False)\n"
+    "    pd.read_parquet(fh.name, use_threads=False)\n"
+)
+
+
+def _probe_native_stack(python_bin: Path) -> int:
+    """Return 0 when `python_bin` imports and runs NumPy/Pandas/PyArrow without faulting."""
+    if not python_bin.exists():
+        return 127
+    env = os.environ.copy()
+    env.setdefault("OMP_NUM_THREADS", "1")
+    env.setdefault("OPENBLAS_NUM_THREADS", "1")
+    env.setdefault("MKL_NUM_THREADS", "1")
+    env.setdefault("ARROW_IO_THREADS", "2")
+    proc = subprocess.run(
+        [str(python_bin), "-c", _NATIVE_PROBE_SNIPPET],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env=env,
+        check=False,
+    )
+    return int(proc.returncode)
+
+
+def _bootstrap_isolated_venv(venv_dir: Path, lock_path: Path) -> Path:
+    """Create or rebuild `.venv` pinned to `requirements.lock`."""
+    venv_python = venv_dir / "bin" / "python"
+    if venv_dir.exists():
+        shutil.rmtree(venv_dir)
+    print(f"Creating isolated virtualenv at {venv_dir}...", flush=True)
+    subprocess.run([sys.executable, "-m", "venv", str(venv_dir)], check=True)
+    subprocess.run([str(venv_python), "-m", "pip", "install", "--upgrade", "pip"], check=True)
+    if lock_path.exists():
+        subprocess.run(
+            [str(venv_python), "-m", "pip", "install", "--require-hashes", "-r", str(lock_path)],
+            check=True,
+        )
+    else:
+        req_path = REPO_ROOT / "requirements.txt"
+        subprocess.run([str(venv_python), "-m", "pip", "install", "-r", str(req_path)], check=True)
+    return venv_python
+
+
+def _ensure_clean_runtime() -> None:
+    """Guarantee we execute inside a crash-free native NumPy/Pandas/PyArrow environment."""
+    if os.environ.get("PRICE_EVAL_BOOTSTRAPPED") == "1":
+        return
+
+    venv_dir = REPO_ROOT / ".venv"
+    venv_python = venv_dir / "bin" / "python"
+    lock_path = REPO_ROOT / "requirements.lock"
+    in_project_venv = Path(sys.prefix).resolve() == venv_dir.resolve()
+
+    # Prefer project `.venv` immediately if already present and healthy.
+    if venv_python.exists() and not in_project_venv:
+        if _probe_native_stack(venv_python) == 0:
+            env = os.environ.copy()
+            env["PRICE_EVAL_BOOTSTRAPPED"] = "1"
+            env["PYTHONPATH"] = str(SRC_DIR)
+            os.execve(str(venv_python), [str(venv_python), str(Path(__file__).resolve()), *sys.argv[1:]], env)
+
+    active_python = venv_python if in_project_venv else Path(sys.executable)
+    rc = _probe_native_stack(active_python)
+    if rc == 0:
+        return
+
+    reason = f"signal {-rc}" if rc < 0 else f"exit code {rc}"
+    print(
+        f"Native stack probe failed in {active_python} ({reason} — typically a global "
+        "Codespaces NumPy/Pandas/PyArrow binary mismatch). Bootstrapping clean .venv...",
+        flush=True,
+    )
+    target_python = _bootstrap_isolated_venv(venv_dir, lock_path)
+    verify_rc = _probe_native_stack(target_python)
+    if verify_rc != 0:
+        raise RuntimeError(f"Fresh .venv at {target_python} failed native probe (rc={verify_rc}).")
+
+    env = os.environ.copy()
+    env["PRICE_EVAL_BOOTSTRAPPED"] = "1"
+    env["PYTHONPATH"] = str(SRC_DIR)
+    os.execve(str(target_python), [str(target_python), str(Path(__file__).resolve()), *sys.argv[1:]], env)
+
+
+def _needs_symbol_backfill(sym: str, days: int, load_fn, warehouse_dir: Path) -> bool:
+    """Return True if `sym` is missing, unreadable, or covers far less than `days`."""
+    min_span_days = max(260, int(days * 0.72))
+    try:
+        df = load_fn(sym, "1d")
+    except Exception as exc:  # noqa: BLE001
+        print(f"   Quarantining unreadable 1d parquet for {sym} ({exc}); will re-ingest.", flush=True)
+        part_dir = warehouse_dir / f"symbol={sym}" / "timeframe=1d"
+        if part_dir.exists():
+            for bad_file in part_dir.glob("*.parquet"):
+                bad_file.unlink(missing_ok=True)
+        return True
+
+    if df.empty or "bar_ts_utc" not in df.columns:
+        return True
+    span_days = int((df["bar_ts_utc"].max() - df["bar_ts_utc"].min()).days)
+    return span_days < min_span_days
 
 
 def _maybe_ingest_missing(days: int) -> None:
-    needed = sorted(set(strategy_universe("hierarchical")) | {BENCHMARK_SYMBOL})
-    missing = [sym for sym in needed if load_from_warehouse(sym, "1d").empty]
-    if not missing:
-        print(f"All {len(needed)} strategy symbols present in 1d warehouse.")
-        return
-    print(f"Ingesting {len(missing)} missing 1d symbol(s) ({days}d lookback)...")
-    sys.path.insert(0, os.path.dirname(__file__))
-    from capture_bars import capture_bars
+    from price.config import WAREHOUSE_DIR
+    from price.strategies import BENCHMARK_SYMBOL, strategy_universe
+    from price.warehouse import load_from_warehouse
 
-    capture_bars(
-        target_symbols=missing,
-        target_timeframes=["1d"],
-        days_lookback=days,
-        use_universal_router=True,
-        post_process=False,
-        include_open_positions=False,
+    needed = sorted(set(strategy_universe("hierarchical")) | {BENCHMARK_SYMBOL})
+    print(f"Checking daily warehouse coverage across {len(needed)} symbols (target: {days}d)...", flush=True)
+    missing = [sym for sym in needed if _needs_symbol_backfill(sym, days, load_from_warehouse, WAREHOUSE_DIR)]
+    if not missing:
+        print(f"All {len(needed)} strategy symbols already have full daily history.", flush=True)
+        return
+
+    print(f"Ingesting {len(missing)} missing/partial daily symbol(s) ({days}d lookback)...", flush=True)
+    capture_script = REPO_ROOT / "scripts" / "capture_bars.py"
+    batch_size = 20
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(SRC_DIR)
+
+    total_batches = (len(missing) + batch_size - 1) // batch_size
+    for idx in range(0, len(missing), batch_size):
+        batch = missing[idx : idx + batch_size]
+        batch_num = idx // batch_size + 1
+        print(
+            f"[Batch {batch_num}/{total_batches}] Capturing {', '.join(batch[:6])}"
+            f"{' ...' if len(batch) > 6 else ''} ({len(batch)} symbols)",
+            flush=True,
+        )
+        cmd = [
+            sys.executable,
+            str(capture_script),
+            "--symbols",
+            *batch,
+            "--timeframes",
+            "1d",
+            "--days",
+            str(days),
+            "--skip-postprocess",
+        ]
+        res = subprocess.run(cmd, env=env, check=False)
+        if res.returncode != 0:
+            print(
+                f"Warning: capture batch {batch_num}/{total_batches} exited with code {res.returncode}; continuing.",
+                flush=True,
+            )
+
+
+def _load_vix_isolated():
+    """Fetch/read daily VIX in a child process when using the default fetcher."""
+    global fetch_vix_daily
+    from price.external_data import _read_cached, fetch_vix_daily as _default_fetch_vix
+
+    if fetch_vix_daily is not None and fetch_vix_daily is not _default_fetch_vix:
+        return fetch_vix_daily()
+
+    cached = _read_cached("vix_daily", max_age_hours=24)
+    if cached is not None and not cached.empty:
+        return cached
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(SRC_DIR)
+    subprocess.run(
+        [sys.executable, "-c", "from price.external_data import fetch_vix_daily; fetch_vix_daily()"],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=30,
+        check=False,
     )
+    return _read_cached("vix_daily", max_age_hours=None)
 
 
 def _fmt_pct(val: float) -> str:
@@ -70,7 +249,7 @@ def _print_summary_table(title: str, rows: list) -> None:
         )
 
 
-def _serialize_result(res: BacktestResult) -> dict:
+def _serialize_result(res) -> dict:
     return {
         "strategy": res.strategy,
         "execution_timing": res.execution_timing,
@@ -87,13 +266,16 @@ def _serialize_result(res: BacktestResult) -> dict:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Evaluate pre-specified equity strategies on 1d warehouse bars.")
-    parser.add_argument("--ingest-missing", action="store_true", help="Fetch 1d bars for any missing strategy symbols before evaluating.")
+    parser.add_argument("--ingest-missing", action="store_true", help="Fetch 1d bars for any missing/partial strategy symbols before evaluating.")
     parser.add_argument("--days", type=int, default=1825, help="Lookback days when --ingest-missing is set (default: 1825).")
     parser.add_argument("--initial-equity", type=float, default=100_000.0, help="Starting capital (default: 100000).")
     parser.add_argument("--etf-cost-bps", type=float, default=2.0, help="Per-leg spread+slippage cost in bps for ETFs (default: 2.0 -> 4 bps RT).")
     parser.add_argument("--stock-cost-bps", type=float, default=5.0, help="Per-leg spread+slippage cost in bps for stocks (default: 5.0 -> 10 bps RT).")
     parser.add_argument("--json-out", type=str, default="", help="Optional path to write full JSON evaluation report.")
     args = parser.parse_args()
+
+    from price.backtest import BacktestConfig, evaluate_strategy_suite
+    from price.strategies import STRATEGY_NAMES
 
     if args.ingest_missing:
         _maybe_ingest_missing(args.days)
@@ -106,13 +288,14 @@ def main() -> int:
 
     vix_df = None
     try:
-        vix_df = fetch_vix_daily()
+        vix_df = _load_vix_isolated()
     except Exception:  # noqa: BLE001
         vix_df = None
 
+    print("Building causal indicator panels and running portfolio simulations...", flush=True)
     suite = evaluate_strategy_suite(config=cfg, vix_series=vix_df)
     loaded = suite["symbols_loaded"]
-    bench: BacktestResult = suite["benchmark"]
+    bench = suite["benchmark"]
     near_map = suite["near_close"]
     open_map = suite["next_open"]
 
@@ -120,13 +303,17 @@ def main() -> int:
         print(
             "Insufficient 1d warehouse history (need >210 daily bars including SPY).\n"
             "Run with --ingest-missing in Codespaces:\n"
-            "  PYTHONPATH=src python3 scripts/evaluate_strategies.py --ingest-missing --days 1825"
+            "  PYTHONPATH=src python3 scripts/evaluate_strategies.py --ingest-missing --days 1825",
+            flush=True,
         )
         return 1
 
     start_d = str(bench.equity_curve["date"].iloc[0])[:10]
     end_d = str(bench.equity_curve["date"].iloc[-1])[:10]
-    print(f"Loaded {len(loaded)} symbols | Evaluation window: {start_d} -> {end_d} ({bench.full_summary.days} trading days)")
+    print(
+        f"Loaded {len(loaded)} symbols | Evaluation window: {start_d} -> {end_d} ({bench.full_summary.days} trading days)",
+        flush=True,
+    )
 
     full_rows = [("spy_buy_and_hold", bench.full_summary)] + [
         (name, near_map[name].full_summary) for name in STRATEGY_NAMES
@@ -182,10 +369,11 @@ def main() -> int:
             "next_open": {k: _serialize_result(v) for k, v in open_map.items()},
         }
         out_path.write_text(json.dumps(payload, indent=2))
-        print(f"\nWrote JSON evaluation report to {out_path}")
+        print(f"\nWrote JSON evaluation report to {out_path}", flush=True)
 
     return 0
 
 
 if __name__ == "__main__":
+    _ensure_clean_runtime()
     sys.exit(main())
