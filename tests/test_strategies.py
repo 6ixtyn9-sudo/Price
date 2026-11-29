@@ -288,7 +288,7 @@ def test_scan_strategy_signals_protects_legacy_spg_and_honors_halt_flag(tmp_path
     for sym, drift in [("SPY", 0.0014), ("XLK", 0.0022), ("XLF", 0.0017), ("GLD", 0.0011)]:
         part = wh_dir / f"symbol={sym}" / "timeframe=1d"
         part.mkdir(parents=True, exist_ok=True)
-        closes = 100.0 * np.cumprod(1.0 + drift + rng.normal(0.0, 0.004, 250))
+        closes = 100.0 * np.cumprod(1.0 + drift + rng.normal(0.0, 0.004, 251))
         _make_daily_bars(sym, closes).to_parquet(part / "data.parquet", index=False)
 
     # Legacy SPG open position (not owned by dual_sleeve)

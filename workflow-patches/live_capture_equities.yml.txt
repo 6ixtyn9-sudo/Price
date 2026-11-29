@@ -1,17 +1,20 @@
 name: Live Capture Equities
 
 on:
+  schedule:
+    # Covers NYSE 15:40 ET near-close across both EDT (19:40 UTC) and EST (20:40 UTC),
+    # plus 12:40 ET early-close sessions / midday stop-ratchet passes (16:40 & 17:40 UTC).
+    - cron: "40 16,17,19,20 * * 1-5"
   workflow_dispatch:
     inputs:
       strategy:
-        description: "Strategy engine to run"
+        description: "Strategy engine to run (locked live candidate: etf_momentum)"
         required: false
-        default: "dual_sleeve"
+        default: "etf_momentum"
         type: choice
         options:
-          - dual_sleeve
           - etf_momentum
-          - hierarchical
+          - dual_sleeve
           - monitored
       near_close_minutes:
         description: "Final minutes before NYSE close allowed for daily entries/rebalances"
@@ -20,7 +23,7 @@ on:
       live_symbols:
         description: "Symbols to capture (space-separated)"
         required: false
-        default: "SPY QQQ IWM DIA GLD IEF TLT USO XLK XLF XLE XLI XLV XLY XLP XLU XLRE XLC XME XOP XRT SMH SOXX IYT IYR IBB XBI KRE KBE AAPL MSFT NVDA GOOGL AMZN META TSLA JPM V JNJ WMT PG MA HD UNH CVX ABBV LLY MRK PEP KO BAC AVGO COST MCD TMO CSX CRM ACN ABT LIN DHR NKE TXN INTC AMD QCOM NFLX ORCL PFE DIS CMCSA VZ ADBE KLAC LRCX AMAT GS CAT GE HON"
+        default: "SPY QQQ IWM DIA GLD IEF TLT USO XLK XLF XLE XLI XLV XLY XLP XLU XLRE XLC XME XOP XRT SMH IYT XBI KRE"
 
 concurrency:
   group: live-capture
@@ -36,7 +39,7 @@ env:
 jobs:
   live-capture:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 45
     permissions:
       contents: write
 
@@ -51,33 +54,40 @@ jobs:
           cache: "pip"
           cache-dependency-path: requirements.lock
 
-      - name: Restore warehouse cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
-        with:
-          path: localdata/warehouse
-          key: research-warehouse-v4-${{ runner.os }}-live-capture-equities-${{ github.run_id }}
-          restore-keys: |
-            research-warehouse-v4-${{ runner.os }}-live-capture-equities-
-
-      - name: Restore operational paper state cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
-        with:
-          path: |
-            localdata/trade_journal.csv
-            localdata/paper_trade_log.csv
-            localdata/stop_state.json
-            localdata/stopout_journal.json
-            localdata/cooldown_journal.json
-          key: live-ops-state-v1-${{ runner.os }}-${{ github.run_id }}
-          restore-keys: |
-            live-ops-state-v1-${{ runner.os }}-
-
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install --require-hashes -r requirements.lock
 
+      - name: Check NYSE regular session status for scheduled triggers
+        id: nyse_gate
+        run: |
+          if [ "${{ github.event_name }}" != "schedule" ]; then
+            echo "active=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          ACTIVE=$(python3 -c "import sys; sys.path.insert(0, 'scripts'); import paper_trade; print('true' if paper_trade.is_nyse_rth_open() else 'false')")
+          echo "active=$ACTIVE" >> "$GITHUB_OUTPUT"
+          if [ "$ACTIVE" != "true" ]; then
+            echo "NYSE regular trading hours closed for this UTC cron slot; skipping scheduled pass."
+          fi
+
+      - name: Restore warehouse cache
+        if: ${{ steps.nyse_gate.outputs.active == 'true' }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: localdata/warehouse
+          key: research-warehouse-equities-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: |
+            research-warehouse-equities-${{ runner.os }}-
+            research-warehouse-v4-${{ runner.os }}-live-capture-equities-
+
+      # Operational paper state (`trade_journal.csv`, `paper_trade_log.csv`,
+      # `stop_state.json`, `stopout_journal.json`, `cooldown_journal.json`) is
+      # tracked directly in git on `main` — never overwritten from Actions cache.
+
       - name: Verify required secrets
+        if: ${{ steps.nyse_gate.outputs.active == 'true' }}
         env:
           ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
           ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
@@ -88,87 +98,56 @@ jobs:
           : "${TIINGO_API_KEY:?Missing repository secret TIINGO_API_KEY}"
 
       - name: Guard against tracked secrets
+        if: ${{ steps.nyse_gate.outputs.active == 'true' }}
         run: |
           if git ls-files --error-unmatch .env >/dev/null 2>&1; then
             echo "::error::.env is tracked by git. Remove it with: git rm --cached .env"
             exit 1
           fi
 
-      - name: Ingest universe data (plus any open equity positions)
+      - name: Ingest completed daily bars for ETF universe and open positions
+        if: ${{ steps.nyse_gate.outputs.active == 'true' }}
         env:
           ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
           ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
           TIINGO_API_KEY: ${{ secrets.TIINGO_API_KEY }}
         run: |
-          MONITORED_SYMBOLS=$(python3 -c "import pandas as pd, os; print(' '.join(sorted(pd.read_csv('localdata/monitored_slices.csv')['symbol'].unique()))) if os.path.exists('localdata/monitored_slices.csv') else ''")
-          SYMBOLS=$(echo "${{ inputs.live_symbols }} $MONITORED_SYMBOLS" | tr ' ' '\n' | grep -v '^$' | sort -u | tr '\n' ' ')
-          echo "Capturing data for active symbols: $SYMBOLS"
+          SYMBOLS=$(echo "${{ inputs.live_symbols || 'SPY QQQ IWM DIA GLD IEF TLT USO XLK XLF XLE XLI XLV XLY XLP XLU XLRE XLC XME XOP XRT SMH IYT XBI KRE' }}" | tr ' ' '\n' | grep -v '^$' | sort -u | tr '\n' ' ')
+          echo "Capturing completed 1d bars for active symbols (plus open positions): $SYMBOLS"
           python scripts/capture_bars.py --symbols $SYMBOLS --timeframes 1d --days 1825 --skip-postprocess
-          python scripts/capture_bars.py --symbols $SYMBOLS --timeframes 15m --days 365
 
-      - name: Run daily strategy and stop/exit management
+      - name: Run daily strategy and protective stop/exit management
+        if: ${{ steps.nyse_gate.outputs.active == 'true' }}
         env:
           ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
           ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
           TIINGO_API_KEY: ${{ secrets.TIINGO_API_KEY }}
         run: |
           python scripts/paper_trade.py \
-            --strategy "${{ inputs.strategy || 'dual_sleeve' }}" \
+            --strategy "${{ inputs.strategy || 'etf_momentum' }}" \
             --near-close-minutes "${{ inputs.near_close_minutes || '25' }}" \
-            --max-notional 20000 --max-open 5 --max-daily-loss 1000 \
+            --max-notional 25000 --max-open 5 --max-daily-loss 1000 \
             --cooldown-seconds 3600 --auto-sizing-equity --risk-fraction 0.005 \
             --max-per-group 2 \
             --max-per-sector 2 \
-            --trail-atr-mult 3.0 --breakeven-trigger-r 1.0 --trail-adaptive \
+            --trail-atr-mult 3.0 --breakeven-trigger-r 1.0 \
             --max-aggregate-risk-pct 0.03 --whipsaw-limit 2 \
-            --cost-spread-bps 1.5 --cost-slippage-bps 3.5 \
-            --watchdog-horizon-multiple 3 \
-            --watchdog-hard-loss-r 2 \
-            --watchdog-loser-stop-fraction 0.5 \
-            --watchdog-no-context-days 45
+            --cost-spread-bps 1.0 --cost-slippage-bps 1.0
 
       - name: ROI watchdog audit (unmatched lots)
+        if: ${{ steps.nyse_gate.outputs.active == 'true' }}
         continue-on-error: true
         run: python scripts/roi_watchdog.py --max-lot-age-days 30
 
-      - name: Check operational paper state cache content
-        id: ops_state
-        run: |
-          shopt -s nullglob
-          files=(
-            localdata/trade_journal.csv
-            localdata/paper_trade_log.csv
-            localdata/stop_state.json
-            localdata/stopout_journal.json
-            localdata/cooldown_journal.json
-          )
-          echo "has_state=false" >> "$GITHUB_OUTPUT"
-          for f in "${files[@]}"; do
-            if [ -s "$f" ]; then
-              echo "has_state=true" >> "$GITHUB_OUTPUT"
-              break
-            fi
-          done
-
-      - name: Save operational paper state cache
-        if: ${{ steps.ops_state.outputs.has_state == 'true' }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
-        with:
-          path: |
-            localdata/trade_journal.csv
-            localdata/paper_trade_log.csv
-            localdata/stop_state.json
-            localdata/stopout_journal.json
-            localdata/cooldown_journal.json
-          key: live-ops-state-v1-${{ runner.os }}-${{ github.run_id }}
-
       - name: Save warehouse cache
+        if: ${{ steps.nyse_gate.outputs.active == 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: localdata/warehouse
-          key: research-warehouse-v4-${{ runner.os }}-live-capture-equities-${{ github.run_id }}
+          key: research-warehouse-equities-${{ runner.os }}-${{ github.run_id }}
 
-      - name: Commit workflow outputs
+      - name: Commit operational state outputs to git
+        if: ${{ steps.nyse_gate.outputs.active == 'true' }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"

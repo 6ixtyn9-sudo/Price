@@ -1,4 +1,5 @@
 import time
+from typing import Optional
 from urllib.parse import quote
 import requests
 import pandas as pd
@@ -292,7 +293,59 @@ def fetch_tiingo_daily_bars(symbol: str, start_dt: datetime, end_dt: datetime) -
         'split_factor', 'dividend_cash'
     ]
     
-    return df[canonical_cols]
+    return filter_completed_daily_bars(df[canonical_cols], reference_utc=end_dt)
+
+
+def filter_completed_daily_bars(
+    df: pd.DataFrame,
+    reference_utc: Optional[datetime] = None,
+    settlement_minutes: int = 10,
+) -> pd.DataFrame:
+    """Drop any 1d equity bar whose NYSE session has not yet closed and settled.
+
+    Prevents inclusive-endDate providers (e.g. Tiingo) or mid-session fetches
+    from persisting partial in-progress daily bars into the 1d warehouse.
+    """
+    if df is None or df.empty or "bar_ts_utc" not in df.columns:
+        return df
+
+    ref = reference_utc if reference_utc is not None else datetime.now(timezone.utc)
+    ref_ts = pd.Timestamp(ref)
+    if ref_ts.tzinfo is None:
+        ref_ts = ref_ts.tz_localize("UTC")
+    else:
+        ref_ts = ref_ts.tz_convert("UTC")
+
+    bar_ts = pd.to_datetime(df["bar_ts_utc"], utc=True, errors="coerce")
+    valid_ts = bar_ts.dropna()
+    if valid_ts.empty:
+        return df
+
+    min_date = (valid_ts.min() - pd.Timedelta(days=5)).strftime("%Y-%m-%d")
+    max_date = (valid_ts.max() + pd.Timedelta(days=5)).strftime("%Y-%m-%d")
+    try:
+        import pandas_market_calendars as mcal
+
+        nyse = mcal.get_calendar("NYSE")
+        sched = nyse.schedule(start_date=min_date, end_date=max_date)
+        close_by_date = {
+            idx.date(): pd.Timestamp(close_val).tz_convert("UTC") + pd.Timedelta(minutes=settlement_minutes)
+            for idx, close_val in sched["market_close"].items()
+        }
+        bar_dates = bar_ts.dt.date
+        settled_mask = bar_dates.map(
+            lambda d: (close_by_date[d] <= ref_ts) if d in close_by_date else (
+                pd.Timestamp(d, tz="America/New_York").replace(hour=16, minute=0).tz_convert("UTC")
+                + pd.Timedelta(minutes=settlement_minutes)
+                <= ref_ts
+            )
+        )
+        return df.loc[settled_mask.fillna(False)].reset_index(drop=True)
+    except Exception:
+        ny_close = bar_ts.dt.floor("D").dt.tz_convert(None).dt.tz_localize("America/New_York") + pd.Timedelta(
+            hours=16, minutes=settlement_minutes
+        )
+        return df.loc[ny_close.dt.tz_convert("UTC") <= ref_ts].reset_index(drop=True)
 
 
 def _build_yfinance_canonical(df: pd.DataFrame, symbol: str, timeframe_str: str) -> pd.DataFrame:
@@ -469,13 +522,17 @@ def fetch_yfinance_daily_bars(symbol: str, start_dt: datetime, end_dt: datetime)
 
     ticker_symbol = symbol.upper().replace("/", "-")
     start_str = start_dt.strftime("%Y-%m-%d")
-    end_str = end_dt.strftime("%Y-%m-%d")
+    # Pass end + 1 day so post-close UTC runs (e.g. 21:30 UTC on the same UTC date)
+    # receive today's completed bar, then filter_completed_daily_bars drops any
+    # unclosed in-session bar before 16:10 ET (or 13:10 ET on early closes).
+    end_str = (end_dt + timedelta(days=1)).strftime("%Y-%m-%d")
 
     df = _yf_history_with_retry(ticker_symbol, f"1d:{symbol}", start=start_str, end=end_str, auto_adjust=False)
     if df.empty:
         return pd.DataFrame()
 
     result = _build_yfinance_canonical(df, symbol, "1d")
+    result = filter_completed_daily_bars(result, reference_utc=end_dt)
     print(f"yfinance: fetched {len(result)} adjusted daily bars for {symbol}")
     return result
 
@@ -524,7 +581,7 @@ def fetch_yfinance_hourly_bars(symbol: str, start_dt: datetime, end_dt: datetime
 def fetch_universal_bars(symbol: str, timeframe_str: str, start_dt: datetime, end_dt: datetime) -> pd.DataFrame:
     """
     Router for US equity & ETF OHLCV bars:
-      - Daily (1d):  yfinance → Tiingo → Alpaca raw (last resort)
+      - Daily (1d):  yfinance → Tiingo (adjusted sources only; never raw unadjusted Alpaca)
       - Hourly (1h): yfinance → Alpaca 1h fallback
       - 15m:         Alpaca
     """
@@ -540,10 +597,12 @@ def fetch_universal_bars(symbol: str, timeframe_str: str, start_dt: datetime, en
             try:
                 return fetch_tiingo_daily_bars(sym, start_dt, end_dt)
             except Exception as e:
-                print(f"yfinance + Tiingo both failed for {sym}, falling back to raw Alpaca daily (unadjusted!): {e}")
-        else:
-            print(f"yfinance failed for {sym}, no Tiingo key, falling back to raw Alpaca daily (unadjusted!)")
-        return fetch_alpaca_bars(sym, timeframe_str, start_dt, end_dt)
+                print(
+                    f"yfinance + Tiingo both failed for {sym} (1d); refusing unadjusted Alpaca 1d fallback: {e}"
+                )
+                return pd.DataFrame()
+        print(f"yfinance failed for {sym} (1d) and no Tiingo key configured; refusing unadjusted Alpaca 1d fallback.")
+        return pd.DataFrame()
 
     if timeframe_str == "1h":
         yf_df = fetch_yfinance_hourly_bars(sym, start_dt, end_dt)

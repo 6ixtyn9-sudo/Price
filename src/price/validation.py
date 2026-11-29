@@ -311,6 +311,7 @@ def deflated_sharpe(
     skewness: float = 0.0,
     kurtosis: float = 3.0,
     benchmark_sr: float = 0.0,
+    min_sharpe_dispersion: float = 0.0,
 ) -> float:
     """Deflated Sharpe Ratio (Bailey & López de Prado, 2014) in [0, 1].
 
@@ -343,7 +344,8 @@ def deflated_sharpe(
         if raw_n >= 1 and effective_n > raw_n:
             raise ValueError("effective_n_trials must be <= n_trials")
 
-    sr_std = float(arr.std(ddof=0)) if arr.size > 1 else 0.0
+    empirical_std = float(arr.std(ddof=1)) if arr.size > 1 else 0.0
+    sr_std = max(empirical_std, max(0.0, float(min_sharpe_dispersion)))
     sr0 = benchmark_sr + (
         expected_max_sharpe(sr_std, effective_n)
         if effective_n > 1.0 and sr_std > 0.0
