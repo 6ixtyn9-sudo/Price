@@ -27,7 +27,7 @@ import re
 import numpy as np
 import pandas as pd
 
-from price.config import DATA_DIR
+from price.config import DATA_DIR, is_equity
 import os
 # Backward-compatible hook for tests/older monitor workflows that monkeypatch
 # a live-refresh fetcher. get_current_state intentionally uses warehouse only.
@@ -635,34 +635,18 @@ def scan_all_slices(
         if sym:
             monitored_symbols.add(sym)
 
-    # G2: Preserve out-of-book equity positions for the sector cap.
-    # We still filter exposure_for_entry_gate for the general max_open cap,
-    # but sector_commit will also include these unmonitored-but-sector-mapped positions.
+    # Equity-only substrate: retain all open equity positions and orders so
+    # out-of-book legacy equity lots (e.g. SPG) still run check_exits and
+    # count accurately toward open-position, sector, and risk caps.
+    open_positions_list = [
+        p for p in open_positions_list
+        if is_equity(str(p.get("symbol", "")).strip().upper())
+    ]
+    open_orders_list = [
+        o for o in open_orders_list
+        if is_equity(str(o.get("symbol", "")).strip().upper())
+    ]
     unmonitored_sector_positions = []
-    if monitored_symbols:
-        from price.universe import get_symbol_sector as _get_sector
-        for p in open_positions_list:
-            sym = str(p.get("symbol", "")).strip().upper()
-            if sym and sym not in monitored_symbols:
-                # If it has a known equity sector, it belongs to this lane's sector cap
-                if _get_sector(sym):
-                    unmonitored_sector_positions.append(p)
-    if monitored_symbols:
-        before_pos = len(open_positions_list)
-        open_positions_list = [
-            p for p in open_positions_list
-            if str(p.get("symbol", "")).strip().upper() in monitored_symbols
-        ]
-        if before_pos != len(open_positions_list):
-            print(f"  Lane scope: filtered {before_pos} → {len(open_positions_list)} open positions "
-                  f"(monitored symbols: {len(monitored_symbols)})")
-        before_ord = len(open_orders_list)
-        open_orders_list = [
-            o for o in open_orders_list
-            if str(o.get("symbol", "")).strip().upper() in monitored_symbols
-        ]
-        if before_ord != len(open_orders_list):
-            print(f"  Lane scope: filtered {before_ord} → {len(open_orders_list)} open orders")
 
     # Treat pending/open orders like open exposure for risk gating so repeated
     # weekend/after-hours scans cannot queue duplicate DAY market orders before

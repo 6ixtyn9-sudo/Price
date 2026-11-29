@@ -34,7 +34,7 @@ from price.warehouse import load_from_warehouse
 
 # Slice filter fields considered "transient" -- they flip every bar and
 # therefore do NOT count as a state-change exit trigger.
-TRANSIENT_FIELDS: set = {"state_session", "state_dow", "state_month"}
+TRANSIENT_FIELDS: set = {"state_session", "state_dow", "state_month", "strategy", "sleeve", "cluster"}
 
 
 def split_filter(slice_filter: Dict[str, str]) -> tuple:
