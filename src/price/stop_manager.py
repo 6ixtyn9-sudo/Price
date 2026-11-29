@@ -115,19 +115,56 @@ def _resolve_atr_for_symbol(symbol: str, timeframe: str) -> Optional[float]:
         return None
 
 
+def _recover_initial_r_from_audit_log(symbol: str) -> Optional[float]:
+    """Best-effort recovery of initial `r_per_share` from `paper_trade_log.csv`."""
+    try:
+        from price.config import DATA_DIR
+
+        log_path = DATA_DIR / "paper_trade_log.csv"
+        if not log_path.exists():
+            return None
+        df = pd.read_csv(log_path)
+        if df.empty or "symbol" not in df.columns:
+            return None
+        sub = df[df["symbol"].astype(str).str.upper() == symbol.upper()]
+        if sub.empty:
+            return None
+        if "action" in sub.columns:
+            attached = sub[sub["action"].astype(str) == "stop_attached"]
+            if not attached.empty:
+                sub = attached
+        last = sub.iloc[-1]
+        for col in ("r_per_share",):
+            if col in last and pd.notna(last[col]):
+                val = float(last[col])
+                if val > 0:
+                    return val
+        if "sizing_atr" in last and pd.notna(last["sizing_atr"]):
+            atr_val = float(last["sizing_atr"])
+            mult = float(last.get("stop_atr_mult", 2.5) or 2.5)
+            if atr_val > 0 and mult > 0:
+                return atr_val * mult
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
 def _adopt_existing_broker_stop(symbol: str, side: str, qty: float, entry_price: float,
                                  broker_order) -> StopState:
     """Build a StopState from a resting stop order the broker already has,
     when local tracking (stop_state.json) shows nothing for this symbol.
 
-    r_per_share is reconstructed from the broker's own stop_price relative
-    to entry_price (NOT recomputed from current ATR), because the order
-    already resting at the broker IS the ground truth for what R this
-    trade is actually risking -- recomputing it from today's ATR could
-    silently change R after the fact. stage is conservatively set to
-    "initial" (assume no ratchet has happened yet); the next scan's normal
-    ratchet logic will correctly advance it forward from the current price
-    if it has, in fact, already earned a breakeven/trailing stage.
+    When the resting stop is still on the initial-risk side of `entry_price`
+    (below entry for longs, above entry for shorts), `r_per_share` is exact
+    from `abs(entry_price - stop_price)` and `stage == "initial"`.
+
+    When the resting stop has already ratcheted to or past `entry_price`
+    (e.g. a breakeven or profitable trailing stop after cache loss), using
+    `abs(entry_price - stop_price)` would collapse `R=0` at breakeven or
+    mis-measure `1R` as locked profit. In that ratcheted case we preserve the
+    earned `"breakeven"` / `"trailing"` stage, recover `r_per_share` from the
+    audit log or daily ATR, and reconstruct `extreme_price` so trailing stops
+    and `+1R` winner exemptions remain intact.
     """
     raw_stop_price = broker_order.get("stop_price")
     try:
@@ -135,23 +172,70 @@ def _adopt_existing_broker_stop(symbol: str, side: str, qty: float, entry_price:
     except (TypeError, ValueError):
         stop_price = None
     if stop_price is None or stop_price != stop_price:
-        # Defensive: a stop order with no stop_price is malformed. Pandas
-        # Series commonly turns None into NaN, so check both None and NaN.
-        # Fall back to treating entry_price as if there's zero cushion (R=0),
-        # which correctly makes current_risk_dollars()/unrealized_r_
-        # multiple() degenerate-safe rather than raising.
-        stop_price = entry_price
-    r_per_share = abs(entry_price - stop_price)
+        return StopState(
+            symbol=symbol.upper(),
+            side=side,
+            qty=qty,
+            entry_price=entry_price,
+            initial_stop_price=entry_price,
+            current_stop_price=entry_price,
+            r_per_share=0.0,
+            stage="initial",
+            extreme_price=entry_price,
+            stop_order_id=broker_order.get("order_id"),
+        )
+
+    is_short = str(side).lower() == "short"
+    ratcheted = (stop_price <= entry_price + 1e-6) if is_short else (stop_price >= entry_price - 1e-6)
+
+    if not ratcheted:
+        r_per_share = abs(entry_price - stop_price)
+        return StopState(
+            symbol=symbol.upper(),
+            side=side,
+            qty=qty,
+            entry_price=entry_price,
+            initial_stop_price=stop_price,
+            current_stop_price=stop_price,
+            r_per_share=r_per_share,
+            stage="initial",
+            extreme_price=entry_price,
+            stop_order_id=broker_order.get("order_id"),
+        )
+
+    if is_short:
+        stage = "trailing" if stop_price < entry_price - 1e-6 else "breakeven"
+    else:
+        stage = "trailing" if stop_price > entry_price + 1e-6 else "breakeven"
+
+    atr = _resolve_atr_for_symbol(symbol, "1d")
+    recovered_r = _recover_initial_r_from_audit_log(symbol)
+    if recovered_r is not None and recovered_r > 0:
+        r_per_share = recovered_r
+    elif atr is not None and atr > 0:
+        r_per_share = 2.5 * float(atr)
+    else:
+        r_per_share = max(abs(stop_price - entry_price), abs(entry_price) * 0.02)
+
+    initial_stop = (entry_price + r_per_share) if is_short else max(0.01, entry_price - r_per_share)
+    trail_span = (3.0 * float(atr)) if (atr is not None and atr > 0) else r_per_share
+    if is_short:
+        implied_extreme = (stop_price - trail_span) if stage == "trailing" else (entry_price - r_per_share)
+        extreme_price = min(entry_price, stop_price, implied_extreme)
+    else:
+        implied_extreme = (stop_price + trail_span) if stage == "trailing" else (entry_price + r_per_share)
+        extreme_price = max(entry_price, stop_price, implied_extreme)
+
     return StopState(
         symbol=symbol.upper(),
         side=side,
         qty=qty,
         entry_price=entry_price,
-        initial_stop_price=stop_price,
+        initial_stop_price=round(initial_stop, 4),
         current_stop_price=stop_price,
-        r_per_share=r_per_share,
-        stage="initial",
-        extreme_price=entry_price,
+        r_per_share=round(r_per_share, 4),
+        stage=stage,
+        extreme_price=round(extreme_price, 4),
         stop_order_id=broker_order.get("order_id"),
     )
 

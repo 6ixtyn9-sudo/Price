@@ -53,6 +53,17 @@ STRATEGY_NAMES: Tuple[str, ...] = (
     "etf_momentum",
 )
 
+LOCKED_DEPLOYMENT_STRATEGY: str = "etf_momentum"
+
+LIVE_ELIGIBLE_STRATEGIES: Tuple[str, ...] = (
+    "etf_momentum",
+    "dual_sleeve",
+)
+
+RETIRED_LIVE_STRATEGIES: Tuple[str, ...] = (
+    "hierarchical",
+)
+
 BENCHMARK_SYMBOL = "SPY"
 
 CORE_RISK_ETFS: Tuple[str, ...] = (
@@ -76,6 +87,9 @@ SECTOR_BENCHMARK_ETFS: Dict[str, str] = {
     "UTIL_REIT": "XLU",
 }
 
+# Research-only static large-cap basket for `hierarchical` (not point-in-time
+# constituent-adjusted; `hierarchical` is retired from live trading in favor of
+# survivorship-free broad/sector ETFs under `etf_momentum`).
 LIQUID_LEADERS: Tuple[str, ...] = (
     # Semis & Tech
     "AAPL", "MSFT", "NVDA", "AVGO", "AMD", "KLAC", "LRCX", "AMAT", "TXN", "QCOM",
@@ -302,6 +316,8 @@ def compute_indicator_frame(
         ],
         axis=1,
     ).max(axis=1)
+    # Simple rolling mean True Range (`SMA(TR, atr_window)`), shared identically
+    # across backtest indicator panels and live volatility sizing.
     atr = tr.rolling(p.atr_window, min_periods=p.atr_window).mean()
 
     ret_day = close.pct_change(1)
@@ -937,16 +953,90 @@ def compute_volatility_sized_qty(
     return max(0, min(qty_notional, qty_risk))
 
 
+def expected_latest_completed_session(
+    reference_utc: Optional[datetime] = None,
+) -> Optional[pd.Timestamp]:
+    """Return the date-normalized UTC timestamp of the most recent completed NYSE session."""
+    ref = reference_utc if reference_utc is not None else datetime.now(timezone.utc)
+    ref_ts = pd.Timestamp(ref)
+    if ref_ts.tzinfo is None:
+        ref_ts = ref_ts.tz_localize("UTC")
+    else:
+        ref_ts = ref_ts.tz_convert("UTC")
+
+    start_str = (ref_ts - pd.Timedelta(days=15)).strftime("%Y-%m-%d")
+    end_str = (ref_ts + pd.Timedelta(days=2)).strftime("%Y-%m-%d")
+    try:
+        import pandas_market_calendars as mcal
+
+        nyse = mcal.get_calendar("NYSE")
+        sched = nyse.schedule(start_date=start_str, end_date=end_str)
+        if sched.empty:
+            return None
+        closes = pd.to_datetime(sched["market_close"], utc=True)
+        completed = sched.loc[closes <= ref_ts]
+        if completed.empty:
+            return None
+        latest_idx = pd.Timestamp(completed.index[-1])
+        return pd.Timestamp(latest_idx.date(), tz="UTC")
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def is_daily_bar_fresh(
+    latest_bar_ts: pd.Timestamp,
+    reference_utc: Optional[datetime] = None,
+) -> Tuple[bool, Optional[pd.Timestamp]]:
+    """Verify `latest_bar_ts` is at least as recent as the latest completed NYSE session."""
+    expected = expected_latest_completed_session(reference_utc=reference_utc)
+    if expected is None:
+        return True, None
+    bar_ts = pd.Timestamp(latest_bar_ts)
+    if bar_ts.tzinfo is None:
+        bar_ts = bar_ts.tz_localize("UTC")
+    else:
+        bar_ts = bar_ts.tz_convert("UTC")
+    return bar_ts.date() >= expected.date(), expected
+
+
 def _load_open_strategy_context() -> Tuple[Dict[str, str], Dict[str, str]]:
     """Recover (symbol -> slice_label, symbol -> sleeve) from trade_journal / fallback."""
     labels: Dict[str, str] = {}
     sleeves: Dict[str, str] = {}
     journal = load_trade_journal()
-    claimed = claiming_entry_rows(journal)
-    for sym, row in claimed.items():
-        lbl = str(row.get("slice_label", "") or "").strip()
-        if lbl:
-            labels[sym] = lbl
+    if journal is not None and not journal.empty and "action" in journal.columns:
+        entries = journal[journal["action"].astype(str) == "entry"].copy()
+        if not entries.empty:
+            status_series = (
+                entries["broker_status"]
+                if "broker_status" in entries.columns
+                else entries.get("status", pd.Series("", index=entries.index))
+            )
+            status = status_series.astype(str).str.lower()
+            entries = entries[status.isin({"filled", "partially_filled", "closed"})].copy()
+        if not entries.empty:
+            qty_col = "filled_qty" if "filled_qty" in entries.columns else "qty"
+            if qty_col in entries.columns:
+                entries["_qty"] = pd.to_numeric(entries[qty_col], errors="coerce").fillna(0.0)
+                entries = entries[entries["_qty"] > 0].copy()
+        if not entries.empty and "timestamp_utc" in entries.columns:
+            entries["ts"] = pd.to_datetime(entries["timestamp_utc"], errors="coerce", utc=True)
+            entries = entries.sort_values("ts").dropna(subset=["ts"])
+        if not entries.empty:
+            try:
+                claimed = claiming_entry_rows(journal, entries)
+            except Exception:  # noqa: BLE001
+                claimed = entries.groupby("symbol").tail(1)
+            for _, row in claimed.iterrows():
+                sym = str(row.get("symbol", "") or "").strip().upper()
+                lbl = str(
+                    row.get("slice_combination", "")
+                    or row.get("slice_label", "")
+                    or ""
+                ).strip()
+                if sym and lbl:
+                    labels[sym] = lbl
+
     open_pos_df = get_open_positions()
     if open_pos_df is not None and not open_pos_df.empty and "symbol" in open_pos_df.columns:
         for raw_sym in open_pos_df["symbol"].dropna().tolist():
@@ -973,12 +1063,20 @@ def scan_strategy_signals(
     entry_sync_blocked: bool = False,
     reconciliation_health: Optional[dict] = None,
     params: Optional[StrategyParameters] = None,
+    reference_utc: Optional[datetime] = None,
+    enforce_bar_freshness: bool = False,
+    allow_retired_research: bool = False,
 ) -> List[dict]:
     """Live execution adapter: runs stops, exits, and daily strategy scan."""
     name = str(strategy_name or "").strip().lower()
     if name not in STRATEGY_NAMES:
         raise ValueError(f"Unknown strategy {strategy_name!r}; expected one of {STRATEGY_NAMES}")
+    if name in RETIRED_LIVE_STRATEGIES and not allow_retired_research:
+        raise ValueError(
+            f"Strategy {name!r} is retired from live trading; locked deployment candidate is {LOCKED_DEPLOYMENT_STRATEGY!r}."
+        )
 
+    now_ts = reference_utc if reference_utc is not None else datetime.now(timezone.utc)
     limits = limits or RiskLimits()
     cost_model = cost_model or default_cost_model()
     p = params or StrategyParameters()
@@ -1003,30 +1101,54 @@ def scan_strategy_signals(
         if is_equity(str(ord_row.get("symbol", "")).strip().upper())
     ]
 
-    exposure_for_entry_gate = open_positions_list + open_orders_list
-    open_positions_notional = total_open_notional(open_positions_list)
     today_pnl = get_today_realized_pnl()
     open_slice_labels, open_sleeves = _load_open_strategy_context()
 
-    # 1. Standard position_manager exit checks (horizon, +1R winner hold, profit locks, watchdog)
+    # 1. Position-manager exit checks:
+    #    - Legacy non-strategy lots (e.g. SPG) retain caller's full `exit_policy`.
+    #    - Strategy-owned lots (`strategy=...`) run pure horizon + `+1R` winner-hold
+    #      with zero un-backtested profit-lock / tail-watchdog exits for 1:1 parity.
     emitted_exit_symbols: Set[str] = set()
-    if open_positions_list:
-        try:
-            pm_exits = check_exits(
-                open_positions_df,
-                open_slice_labels,
-                exit_policy=exit_policy,
+    if open_positions_list and open_positions_df is not None and not open_positions_df.empty:
+        sym_series = open_positions_df["symbol"].astype(str).str.strip().str.upper()
+        is_strategy_lot = sym_series.map(lambda s: "strategy=" in str(open_slice_labels.get(s, "")))
+        legacy_df = open_positions_df.loc[~is_strategy_lot]
+        strat_df = open_positions_df.loc[is_strategy_lot]
+
+        pm_exits: List[dict] = []
+        if not legacy_df.empty:
+            try:
+                pm_exits.extend(check_exits(legacy_df, open_slice_labels, exit_policy=exit_policy))
+            except Exception as exc:  # noqa: BLE001
+                print(f"  legacy exit-check failed: {exc}")
+
+        if not strat_df.empty:
+            strategy_parity_policy = ExitPolicy(
+                horizon_bars=p.trend_exit_horizon,
+                respect_r_multiple_gate=True,
+                profit_policy=None,
+                pure_horizon_exits=True,
+                watchdog=None,
             )
-        except Exception as exc:  # noqa: BLE001
-            print(f"  exit-check failed: {exc}")
-            pm_exits = []
+            try:
+                strat_exits = check_exits(strat_df, open_slice_labels, exit_policy=strategy_parity_policy)
+            except Exception as exc:  # noqa: BLE001
+                print(f"  strategy exit-check failed: {exc}")
+                strat_exits = []
+            for intent in strat_exits:
+                if intent.get("action") == "exit":
+                    raw_reason = str(intent.get("reason", "") or "")
+                    if not raw_reason.startswith("strategy_exit"):
+                        intent = {**intent, "reason": f"strategy_exit (horizon): {raw_reason}"}
+                pm_exits.append(intent)
+
         for intent in pm_exits:
             if intent.get("action") == "exit":
                 emitted_exit_symbols.add(str(intent.get("symbol", "")).upper())
             signals.append({
                 "kind": "exit_intent",
                 **intent,
-                "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                "timestamp_utc": now_ts.isoformat(),
             })
 
     # 2. Broker-side protective stop reconciliation (covers legacy SPG and strategy lots)
@@ -1039,7 +1161,7 @@ def scan_strategy_signals(
         signals.append({
             "kind": "stop_intent",
             **intent,
-            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+            "timestamp_utc": now_ts.isoformat(),
         })
 
     open_stop_states = load_stop_states()
@@ -1049,7 +1171,7 @@ def scan_strategy_signals(
     for pos in open_positions_list:
         sym = str(pos.get("symbol", "")).strip().upper()
         lbl = open_slice_labels.get(sym, "")
-        if f"strategy={name}" in lbl:
+        if f"strategy={name}" in lbl and sym not in emitted_exit_symbols:
             strategy_owned_open.add(sym)
 
     symbols_needed = sorted(set(strategy_universe(name)) | strategy_owned_open | {BENCHMARK_SYMBOL})
@@ -1065,7 +1187,7 @@ def scan_strategy_signals(
             "symbol": BENCHMARK_SYMBOL,
             "timeframe": "1d",
             "reason": "missing_spy_daily_warehouse",
-            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+            "timestamp_utc": now_ts.isoformat(),
         })
         return signals
 
@@ -1075,6 +1197,21 @@ def scan_strategy_signals(
         return signals
 
     latest_day = pd.Timestamp(spy_panel.index[-1])
+    if enforce_bar_freshness or reference_utc is not None:
+        fresh, expected_session = is_daily_bar_fresh(latest_day, reference_utc=now_ts)
+        if not fresh and expected_session is not None:
+            signals.append({
+                "kind": "state_unavailable",
+                "symbol": BENCHMARK_SYMBOL,
+                "timeframe": "1d",
+                "reason": (
+                    f"stale_daily_bar: latest={latest_day.strftime('%Y-%m-%d')} "
+                    f"< expected={expected_session.strftime('%Y-%m-%d')}"
+                ),
+                "timestamp_utc": now_ts.isoformat(),
+            })
+            return signals
+
     vix_df = None
     try:
         from price.external_data import fetch_vix_daily
@@ -1084,7 +1221,7 @@ def scan_strategy_signals(
 
     snapshot = snapshot_from_panel(panel, latest_day, vix_series=vix_df)
     # Use real-time calendar check for live execution day blackout as well
-    live_blackout = bool(is_blackout(pd.Timestamp.now(tz="UTC")))
+    live_blackout = bool(is_blackout(pd.Timestamp(now_ts).tz_convert("UTC")))
     if live_blackout and not snapshot.blackout:
         snapshot = MarketSnapshot(
             as_of=snapshot.as_of,
@@ -1113,11 +1250,23 @@ def scan_strategy_signals(
             "action": "exit",
             "timeframe": "1d",
             "reason": f"strategy_exit ({name}): {st_exit.reason}",
-            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+            "timestamp_utc": now_ts.isoformat(),
         })
         emitted_exit_symbols.add(st_exit.symbol)
 
-    # 5. Size and risk-gate each ranked candidate entry
+    # 5. Net out positions scheduled for same-pass exit before sizing/risk-gating replacements
+    remaining_open_positions = [
+        pos for pos in open_positions_list
+        if str(pos.get("symbol", "")).strip().upper() not in emitted_exit_symbols
+    ]
+    exposure_for_entry_gate = remaining_open_positions + open_orders_list
+    open_positions_notional = total_open_notional(remaining_open_positions)
+    active_stop_states = {
+        sym: st_state
+        for sym, st_state in open_stop_states.items()
+        if str(sym).strip().upper() not in emitted_exit_symbols
+    }
+
     exposure_symbols = {
         str(pos.get("symbol", "")).upper()
         for pos in exposure_for_entry_gate
@@ -1180,7 +1329,7 @@ def scan_strategy_signals(
                 symbol_risk_group=candidate_group,
                 open_position_risk_groups=open_position_risk_groups,
                 proposed_r_dollars=proposed_r_dollars,
-                open_stop_states=open_stop_states,
+                open_stop_states=active_stop_states,
                 equity_for_risk_cap=limits.account_equity_for_sizing,
                 open_positions_notional=open_positions_notional,
                 buying_power=buying_power,
@@ -1252,7 +1401,7 @@ def scan_strategy_signals(
             "strategy_score": round(cand.score, 4),
             "strategy_rationale": cand.rationale,
             "risk_check": risk_payload,
-            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+            "timestamp_utc": now_ts.isoformat(),
         }
         if tradable:
             sector_commit.append({"symbol": cand.symbol, "market_value": qty * cand.close_adj})
