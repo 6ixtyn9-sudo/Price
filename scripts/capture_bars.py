@@ -23,8 +23,6 @@ from price.data_sources import (
     fetch_universal_bars,
     fetch_alpaca_bars,
     fetch_tiingo_daily_bars,
-    fetch_alpaca_futures_bars,
-    fetch_crypto_bars,
     resolve_universal_source,
 )
 from price.warehouse import save_to_warehouse, load_from_warehouse, resample_15m_to_1h, propagate_adjustment_factors
@@ -154,10 +152,8 @@ def capture_bars(
             # fetch_universal_bars.
             if use_universal_router:
                 source = resolve_universal_source(symbol, tf)
-            elif is_crypto(symbol):
-                source = "alpaca_crypto"
-            elif is_futures(symbol):
-                source = "alpaca_futures"
+            elif not is_equity(symbol):
+                raise ValueError(f"Non-equity symbol '{symbol}' is not supported.")
             elif tf == "1d" and symbol in ETF_SYMBOLS:
                 source = "tiingo"
             else:
@@ -189,12 +185,9 @@ def capture_bars(
                 if use_universal_router:
                     df = fetch_universal_bars(symbol, tf, start_dt, end_dt)
                 else:
-                    # legacy path
-                    if is_futures(symbol):
-                        df = fetch_alpaca_futures_bars(symbol, tf, start_dt, end_dt)
-                    elif is_crypto(symbol):
-                        df = fetch_crypto_bars(symbol, tf, start_dt, end_dt)
-                    elif tf == "1d" and source == "tiingo":
+                    if not is_equity(symbol):
+                        raise ValueError(f"Non-equity symbol '{symbol}' is not supported.")
+                    if tf == "1d" and source == "tiingo":
                         df = fetch_tiingo_daily_bars(symbol, start_dt, end_dt)
                     else:
                         df = fetch_alpaca_bars(symbol, tf, start_dt, end_dt)

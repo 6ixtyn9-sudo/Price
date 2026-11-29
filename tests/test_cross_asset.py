@@ -7,7 +7,7 @@ SRC = Path(__file__).resolve().parent.parent / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from price.discovery import align_cross_asset_states  # noqa: E402
+from price.features import align_cross_asset_states  # noqa: E402
 
 
 def _ts(*args):
