@@ -7386,3 +7386,12 @@ Following two independent adversarial quantitative & systems audits, `etf_moment
     3. **Realized execution cost verification:** Realized entry/exit slippage + spread measured from `trade_journal.csv` vs signal `close_adj` `<= 4.0 bps/leg` (`<= 2x` modeled `etf_leg_cost_bps = 2.0`).
     4. **Operational reliability:** Scheduled near-close workflow & broker-reconciliation fault rate `< 1` missed/failed session per month.
 
+### 2026-11-30 — Promotion of 5-slot `dual_sleeve` (`3` trend + `2` pullback) as locked live deployment strategy
+
+Following Session 1 (`2026-11-30`, where `SPG` exited at `$234.848` for `+$67.68` and all 4 `etf_momentum` trend slots `XLV`, `XLF`, `XRT`, `USO` filled and attached `GTC` stops), the operator promoted already-validated **`dual_sleeve`** (`5` slots: `3` cross-sectional ETF trend slots + `2` `7`-day oversold ETF pullback slots) to `LOCKED_DEPLOYMENT_STRATEGY` without adding new free parameters (`Registry N=10`, `N_eff=2.40` unchanged):
+
+- **Validated 10-year `live_delayed` metrics (`dual_sleeve*`):** Full `4.26%` CAGR, `0.82` Sharpe, `8.37%` MaxDD | OOS `6.32%` CAGR, `5.79%` AnnVol, **`1.09` LiveDel SR** (`1.05` `FillHairSR`, `1.00` SameBar SR, `1.19` NextOpen SR / `+33.04%`), **`7.91%` MaxDD** (`SPY` `18.76%`), **`DSR(N_eff=2.40) = 0.948` -> `PASS`**, `369` OOS trades, `PF 1.53`.
+- **Seamless open-lot handoff & 50-session parity (`src/price/strategies.py`, `scripts/verify_live_parity.py`):** `scan_strategy_signals("dual_sleeve")` seamlessly adopts open `strategy=etf_momentum + sleeve=trend` ETF lots (`XLV`, `XLF`, `XRT`, `USO`) into `dual_sleeve`'s trend sleeve without forced sell-and-rebuy churn, immediately opening slot `#5` for an oversold ETF pullback and settling to `3` trend + `2` pullback slots as trend positions naturally rotate. `verify_live_parity.py` passed all 4 checks (`ok: true`, `mismatches: []`) on `dual_sleeve`.
+- **Forward 60-session paper gates (`dual_sleeve`):** `>= 60` completed NYSE sessions from promotion, annualized forward paper Sharpe `>= 0.55` (`0.5x` OOS `1.09`), MaxDD `<= 11.9%` (`1.5x` OOS `7.91%`), realized slippage `<= 4.0 bps/leg`, and `< 1` ops fault/month.
+
+
