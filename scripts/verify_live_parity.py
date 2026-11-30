@@ -1,4 +1,4 @@
-"""Deterministic live-vs-backtest parity harness for `etf_momentum`.
+"""Deterministic live-vs-backtest parity harness for the locked live strategy (`dual_sleeve`).
 
 Verifies that the live execution path (`scan_strategy_signals` + `position_manager`
 + `trade_journal` + `risk_limits`) matches `run_portfolio_backtest(...,
@@ -620,7 +620,7 @@ def run_parity_verification(
                         "broker_status": "filled",
                         "timeframe": "1d",
                         "entry_bar_ts": (prev_day - pd.Timedelta(days=5)).isoformat(),
-                        "slice_combination": "strategy=etf_momentum + sleeve=trend + cluster=energy",
+                        "slice_combination": f"strategy={LOCKED_DEPLOYMENT_STRATEGY} + sleeve=trend + cluster=energy",
                     },
                 ]
             )

@@ -766,9 +766,9 @@ def main() -> int:
         choices=["monitored", "etf_momentum", "dual_sleeve"],
         default="monitored",
         help=(
-            "Signal engine to run: 'etf_momentum' (locked live deployment strategy), "
-            "'dual_sleeve', or 'monitored' (legacy CSV book). Single-stock 'hierarchical' "
-            "is retired from live trading."
+            "Signal engine to run: 'dual_sleeve' (locked 5-slot live deployment strategy: "
+            "3 trend + 2 oversold pullback), 'etf_momentum', or 'monitored' (legacy CSV book). "
+            "Single-stock 'hierarchical' is retired from live trading."
         ),
     )
     parser.add_argument(
