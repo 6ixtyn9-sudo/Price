@@ -494,7 +494,7 @@ def test_correlation_clustered_effective_trials_registry_and_fill_haircut():
     from verify_live_parity import build_synthetic_parity_frames
 
     reg = load_trial_registry()
-    assert reg.get("locked_deployment_candidate") == "etf_momentum"
+    assert reg.get("locked_deployment_candidate") == "dual_sleeve"
     assert load_registered_trial_count() >= 10
 
     # Equicorrelation participation ratio check: N=10, rho=0.6 -> 10 / (1 + 9 * 0.36) == 2.3585
@@ -524,5 +524,85 @@ def test_correlation_clustered_effective_trials_registry_and_fill_haircut():
         config=BacktestConfig(execution_timing="live_delayed", delayed_fill_probability=0.0),
     )
     assert len(zero_fill.trades) == 0
+
+
+def test_dual_sleeve_seamlessly_adopts_open_etf_momentum_trend_lots(tmp_path, monkeypatch):
+    """Switching from 4-slot etf_momentum to 5-slot dual_sleeve adopts open trend ETFs without churn."""
+    import price.risk_limits as rl
+    import price.stops as stops_mod
+    import price.strategies as st
+    import price.trading as tr
+    from verify_live_parity import build_synthetic_parity_frames
+
+    frames = build_synthetic_parity_frames(total_sessions=255)
+    monkeypatch.setattr(st, "load_from_warehouse", lambda sym, tf="1d": frames.get(sym, pd.DataFrame()).copy())
+    monkeypatch.setattr("price.position_manager.load_from_warehouse", lambda sym, tf="1d": frames.get(sym, pd.DataFrame()).copy())
+    monkeypatch.setattr(rl, "HALT_FLAG_PATH", tmp_path / "NO_HALT.flag")
+    monkeypatch.setattr(tr, "TRADE_JOURNAL_PATH", tmp_path / "trade_journal.csv")
+    monkeypatch.setattr(stops_mod, "STOP_STATE_PATH", tmp_path / "stop_state.json")
+    monkeypatch.setattr(st, "get_open_orders", lambda: pd.DataFrame())
+    monkeypatch.setattr(st, "reconcile_stops", lambda *a, **kw: [])
+    monkeypatch.setattr("price.external_data.fetch_vix_daily", lambda: None)
+
+    spy_df = frames["SPY"]
+    prev_day = pd.Timestamp(spy_df["bar_ts_utc"].iloc[-2])
+    held_lots = [
+        ("XLV", "strategy=etf_momentum + sleeve=trend + cluster=healthcare", 140.0, 57),
+        ("XLF", "strategy=etf_momentum + sleeve=trend + cluster=financials", 57.0, 194),
+        ("XRT", "strategy=etf_momentum + sleeve=trend + cluster=consumer", 90.0, 88),
+        ("USO", "strategy=etf_momentum + sleeve=trend + cluster=energy_materials", 137.0, 41),
+    ]
+    open_pos_df = pd.DataFrame(
+        [
+            {"symbol": sym, "qty": float(qty), "side": "long", "avg_entry_price": px, "current_price": px * 1.01, "market_value": px * qty}
+            for sym, _, px, qty in held_lots
+        ]
+    )
+    monkeypatch.setattr(st, "get_open_positions", lambda: open_pos_df)
+
+    pd.DataFrame(
+        [
+            {
+                "timestamp_utc": prev_day.isoformat(),
+                "action": "entry",
+                "symbol": sym,
+                "side": "buy",
+                "qty": qty,
+                "filled_qty": qty,
+                "filled_avg_price": px,
+                "broker_status": "filled",
+                "timeframe": "1d",
+                "entry_bar_ts": prev_day.isoformat(),
+                "exit_horizon": 20,
+                "stop_atr_mult": 2.5,
+                "slice_label": lbl,
+                "slice_combination": lbl,
+            }
+            for sym, lbl, px, qty in held_lots
+        ]
+    ).to_csv(tr.TRADE_JOURNAL_PATH, index=False)
+    stops_mod.save_stop_states({})
+
+    limits = rl.RiskLimits(
+        max_notional_per_position=25_000.0,
+        max_open_positions=5,
+        account_equity_for_sizing=98_000.0,
+        risk_fraction_per_trade=0.005,
+        max_aggregate_open_risk_pct=0.03,
+        max_positions_per_risk_group=2,
+        max_positions_per_sector=2,
+    )
+    sigs = st.scan_strategy_signals("dual_sleeve", limits=limits, dry_run=False)
+    entries = [s for s in sigs if s["kind"] == "entry_signal" and s.get("tradable")]
+    exits = [s for s in sigs if s["kind"] == "exit_intent" and s.get("action") == "exit"]
+    exited_syms = {s["symbol"] for s in exits}
+    remaining_held = 4 - len(exited_syms)
+    # Total active + newly proposed tradable entries must never exceed the 5-slot dual_sleeve cap
+    assert remaining_held + len(entries) <= 5
+    # Any newly proposed entry when 4 trend lots remain must be a pullback sleeve slot (#5), never a 5th trend lot
+    if remaining_held >= 3:
+        for ent in entries:
+            assert "sleeve=pullback" in ent["slice_combination"]
+
 
 

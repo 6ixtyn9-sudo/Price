@@ -20,7 +20,7 @@ portfolio backtester (``price.backtest``) and live signal generation
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import math
-from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Dict, Iterable, List, Mapping, Optional, Set, Tuple
 
 import numpy as np
 import pandas as pd
@@ -53,11 +53,11 @@ STRATEGY_NAMES: Tuple[str, ...] = (
     "etf_momentum",
 )
 
-LOCKED_DEPLOYMENT_STRATEGY: str = "etf_momentum"
+LOCKED_DEPLOYMENT_STRATEGY: str = "dual_sleeve"
 
 LIVE_ELIGIBLE_STRATEGIES: Tuple[str, ...] = (
-    "etf_momentum",
     "dual_sleeve",
+    "etf_momentum",
 )
 
 RETIRED_LIVE_STRATEGIES: Tuple[str, ...] = (
@@ -630,6 +630,8 @@ def evaluate_etf_momentum(
         m = snapshot.metrics.get(sym)
         rnk = rank_by_symbol.get(sym)
         if m is None or not _finite(m.close_adj, m.sma_long):
+            kept_clusters.add(cluster_for_symbol(sym))
+            active_kept_count += 1
             continue
         if m.close_adj <= m.sma_long:
             plan.exits.append(StrategyExit(sym, "trend_broken_below_long_sma"))
@@ -701,6 +703,11 @@ def evaluate_dual_sleeve(
             continue
         m = snapshot.metrics.get(sym)
         if m is None or not _finite(m.close_adj, m.sma_long):
+            if sleeve == "pullback":
+                kept_pullback += 1
+            else:
+                kept_trend += 1
+            used_clusters.add(cluster_for_symbol(sym))
             continue
         if sleeve == "pullback":
             if m.close_adj < m.sma_long:
@@ -765,7 +772,11 @@ def evaluate_dual_sleeve(
                 )
             )
         pullback_cands.sort(key=lambda c: c.score, reverse=True)
-        pb_slots_left = max(0, p.dual_pullback_slots - kept_pullback)
+        total_dual_slots = p.dual_trend_slots + p.dual_pullback_slots
+        pb_slots_left = min(
+            max(0, p.dual_pullback_slots - kept_pullback),
+            max(0, total_dual_slots - kept_trend - kept_pullback),
+        )
         for cand in pullback_cands:
             if pb_slots_left <= 0:
                 break
@@ -1221,7 +1232,9 @@ def scan_strategy_signals(
     for pos in open_positions_list:
         sym = str(pos.get("symbol", "")).strip().upper()
         lbl = open_slice_labels.get(sym, "")
-        if f"strategy={name}" in lbl:
+        if f"strategy={name}" in lbl or (
+            name == "dual_sleeve" and "strategy=etf_momentum" in lbl and "sleeve=trend" in lbl
+        ):
             strategy_owned_open.add(sym)
 
     symbols_needed = sorted(set(strategy_universe(name)) | strategy_owned_open | {BENCHMARK_SYMBOL})
