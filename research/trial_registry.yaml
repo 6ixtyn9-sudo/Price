@@ -4,7 +4,7 @@
 # evaluated on warehouse bars MUST be appended to `trials` BEFORE running `evaluate_strategies.py`.
 {
   "schema_revision": "initial",
-  "locked_deployment_candidate": "etf_momentum",
+  "locked_deployment_candidate": "dual_sleeve",
   "frozen_baseline_commit": "96229b957fbafd602207b06b8f020e599780d7db",
   "governance_policy": {
     "append_before_evaluation": true,
@@ -16,16 +16,16 @@
     {
       "id": "etf_momentum",
       "category": "daily_etf_strategy",
-      "status": "locked_candidate",
+      "status": "active_benchmark",
       "has_daily_oos_curve": true,
       "description": "Cross-sectional multi-horizon skip-month ETF momentum with macro regime & VIX filter"
     },
     {
       "id": "dual_sleeve",
       "category": "daily_etf_strategy",
-      "status": "active_benchmark",
+      "status": "locked_candidate",
       "has_daily_oos_curve": true,
-      "description": "Combined ETF trend-momentum and oversold pullback sleeve"
+      "description": "Combined ETF trend-momentum (3 slots) and oversold pullback (2 slots) 5-slot sleeve"
     },
     {
       "id": "hierarchical",
