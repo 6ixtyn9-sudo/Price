@@ -1,1 +1,58 @@
-{}
+{
+  "USO": {
+    "symbol": "USO",
+    "side": "long",
+    "qty": 41.0,
+    "entry_price": 137.79,
+    "initial_stop_price": 125.9007085091727,
+    "current_stop_price": 125.9007085091727,
+    "r_per_share": 11.889291490827286,
+    "stage": "initial",
+    "extreme_price": 137.79,
+    "stop_order_id": "e4858e4e-a35f-40e5-a03f-3f655cbef1aa",
+    "opened_at": "2026-11-30T20:54:16.292128+00:00",
+    "updated_at": "2026-11-30T20:54:16.292128+00:00"
+  },
+  "XLF": {
+    "symbol": "XLF",
+    "side": "long",
+    "qty": 194.0,
+    "entry_price": 57.09,
+    "initial_stop_price": 54.57750073569162,
+    "current_stop_price": 54.57750073569162,
+    "r_per_share": 2.512499264308384,
+    "stage": "initial",
+    "extreme_price": 57.09,
+    "stop_order_id": "632599cd-5541-4227-9a53-6a318dc73234",
+    "opened_at": "2026-11-30T20:54:16.744044+00:00",
+    "updated_at": "2026-11-30T20:54:16.744044+00:00"
+  },
+  "XLV": {
+    "symbol": "XLV",
+    "side": "long",
+    "qty": 57.0,
+    "entry_price": 184.3,
+    "initial_stop_price": 175.7928654261998,
+    "current_stop_price": 175.7928654261998,
+    "r_per_share": 8.507134573800224,
+    "stage": "initial",
+    "extreme_price": 184.3,
+    "stop_order_id": "58fba1f0-ef22-4aae-b28c-5d57591b82f3",
+    "opened_at": "2026-11-30T20:54:17.217719+00:00",
+    "updated_at": "2026-11-30T20:54:17.217719+00:00"
+  },
+  "XRT": {
+    "symbol": "XRT",
+    "side": "long",
+    "qty": 88.0,
+    "entry_price": 89.92,
+    "initial_stop_price": 84.40928969247001,
+    "current_stop_price": 84.40928969247001,
+    "r_per_share": 5.510710307529995,
+    "stage": "initial",
+    "extreme_price": 89.92,
+    "stop_order_id": "344b59c3-70a7-4bc3-96e6-85f29f70d75b",
+    "opened_at": "2026-11-30T20:54:17.643597+00:00",
+    "updated_at": "2026-11-30T20:54:17.643597+00:00"
+  }
+}
