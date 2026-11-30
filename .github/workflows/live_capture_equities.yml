@@ -10,9 +10,9 @@ on:
   workflow_dispatch:
     inputs:
       strategy:
-        description: "Strategy engine to run (locked live candidate: etf_momentum)"
+        description: "Strategy engine to run (locked live candidate: dual_sleeve)"
         required: false
-        default: "etf_momentum"
+        default: "dual_sleeve"
         type: choice
         options:
           - etf_momentum
@@ -126,7 +126,7 @@ jobs:
           TIINGO_API_KEY: ${{ secrets.TIINGO_API_KEY }}
         run: |
           python scripts/paper_trade.py \
-            --strategy "${{ inputs.strategy || 'etf_momentum' }}" \
+            --strategy "${{ inputs.strategy || 'dual_sleeve' }}" \
             --near-close-minutes "${{ inputs.near_close_minutes || '25' }}" \
             --max-notional 25000 --max-open 5 --max-daily-loss 1000 \
             --cooldown-seconds 3600 --auto-sizing-equity --risk-fraction 0.005 \
