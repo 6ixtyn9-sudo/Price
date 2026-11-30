@@ -2932,3 +2932,5 @@ f0d93c70-90dd-44b0-b84f-c69841d829ed,,,,,231.5,,replaced,,protective_stop_replac
 1ffb68d2-8bca-4b2f-9b41-8e8f6a1e7c02,,,,,232.62,,replaced,,protective_stop_replace,2026-11-27T15:24:08.203919+00:00,replaced,0.0,,,2026-11-27T15:35:47.207775+00:00,,,,,,,,,,735783fb-94f0-4f1c-a029-e4f2e2c2ee74,,,
 a1ff4ea4-d255-44bf-9067-4d610a356d8f,,,,,233.04,,replaced,,protective_stop_replace,2026-11-27T15:31:38.204351+00:00,replaced,0.0,,,2026-11-27T16:31:57.863499+00:00,,,,,,,,,,1ffb68d2-8bca-4b2f-9b41-8e8f6a1e7c02,,,
 e0d4571b-1ad3-4fb9-a42a-f48c2acb72f7,,,,,233.2,,new,,protective_stop_replace,2026-11-27T16:28:13.749990+00:00,new,0.0,,,2026-11-27T16:31:57.863499+00:00,,,,,,,,,,a1ff4ea4-d255-44bf-9067-4d610a356d8f,,,
+e0d4571b-1ad3-4fb9-a42a-f48c2acb72f7,,,,,,,cancel_requested,,order_cancel,2026-11-30T15:22:13.352348+00:00,,,,,,,,,,,,,,,,,,
+a571bfbb-b64c-4f90-87d9-8b92e3cbb66f,SPG,10.0,close,,,,pending_new,2026-11-30 15:22:14.207115+00:00,exit,2026-11-30T15:22:14.230267+00:00,,,,,,,,,,,228.08,234.965,,,,,,
