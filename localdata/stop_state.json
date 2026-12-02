@@ -1,18 +1,4 @@
 {
-  "USO": {
-    "symbol": "USO",
-    "side": "long",
-    "qty": 41.0,
-    "entry_price": 137.79,
-    "initial_stop_price": 125.9007085091727,
-    "current_stop_price": 125.9007085091727,
-    "r_per_share": 11.889291490827286,
-    "stage": "initial",
-    "extreme_price": 137.79,
-    "stop_order_id": "e4858e4e-a35f-40e5-a03f-3f655cbef1aa",
-    "opened_at": "2026-11-30T20:54:16.292128+00:00",
-    "updated_at": "2026-11-30T20:54:16.292128+00:00"
-  },
   "XLF": {
     "symbol": "XLF",
     "side": "long",
