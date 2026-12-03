@@ -49,6 +49,16 @@ jobs:
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
 
+      # Scheduled runs can be queued with an older event SHA. The concurrency
+      # group serializes runs, but checkout still uses that original SHA. Refresh
+      # from the branch head before touching shared journal/stop state.
+      - name: Sync latest branch state before processing
+        run: |
+          branch="${GITHUB_REF_NAME:-main}"
+          git fetch --no-tags origin "+refs/heads/${branch}:refs/remotes/origin/${branch}"
+          git reset --hard "refs/remotes/origin/${branch}"
+          echo "Synced operational state to $(git rev-parse --short HEAD) on ${branch}."
+
       - name: Setup Python
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6.3.0
         with:
@@ -183,8 +193,22 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
           git commit -m "chore(live-capture): update workflow output [skip ci]"
+          branch="${GITHUB_REF_NAME:-main}"
           for attempt in 1 2 3; do
-            git pull --rebase --autostash origin "${GITHUB_REF_NAME:-main}" && git push --force-with-lease && break
+            git fetch --no-tags origin "+refs/heads/${branch}:refs/remotes/origin/${branch}"
+
+            if ! git rebase "refs/remotes/origin/${branch}"; then
+              git rebase --abort || true
+              echo "::error::Operational output conflicts with newer ${branch}; refusing to overwrite journal rows."
+              echo "### ERROR: Operational output rebase conflicted; state remains on runner" >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
+
+            if git push origin "HEAD:refs/heads/${branch}"; then
+              echo "Operational state committed to origin/${branch}."
+              exit 0
+            fi
+
             if [ "$attempt" = 3 ]; then
               echo "::error::git push failed after 3 attempts; broker state updated but operational commit was not pushed"
               echo "### ERROR: Operational state git push failed after 3 attempts" >> "$GITHUB_STEP_SUMMARY"
