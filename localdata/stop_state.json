@@ -1,18 +1,4 @@
 {
-  "XLF": {
-    "symbol": "XLF",
-    "side": "long",
-    "qty": 194.0,
-    "entry_price": 57.09,
-    "initial_stop_price": 54.57750073569162,
-    "current_stop_price": 54.57750073569162,
-    "r_per_share": 2.512499264308384,
-    "stage": "initial",
-    "extreme_price": 57.09,
-    "stop_order_id": "632599cd-5541-4227-9a53-6a318dc73234",
-    "opened_at": "2026-11-30T20:54:16.744044+00:00",
-    "updated_at": "2026-11-30T20:54:16.744044+00:00"
-  },
   "XLV": {
     "symbol": "XLV",
     "side": "long",
