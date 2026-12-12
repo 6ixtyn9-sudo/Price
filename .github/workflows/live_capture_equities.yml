@@ -97,6 +97,8 @@ jobs:
       # Operational paper state (`trade_journal.csv`, `paper_trade_log.csv`,
       # `stop_state.json`, `stopout_journal.json`, `cooldown_journal.json`) is
       # tracked directly in git on `main` — never overwritten from Actions cache.
+      # Aged audit-log rows rotate into localdata/archive/paper_trade_log/YYYY-MM.csv.gz
+      # (scripts/rotate_audit_log.py, before the commit step) and are committed once.
 
       - name: Verify required secrets
         if: ${{ steps.nyse_gate.outputs.active == 'true' }}
@@ -151,6 +153,10 @@ jobs:
         continue-on-error: true
         run: python scripts/roi_watchdog.py --max-lot-age-days 30
 
+      - name: Rotate audit log into monthly gzip archives
+        if: ${{ steps.nyse_gate.outputs.active == 'true' }}
+        run: python scripts/rotate_audit_log.py --apply
+
       - name: Save warehouse cache
         if: ${{ steps.nyse_gate.outputs.active == 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
@@ -179,6 +185,9 @@ jobs:
           done
           if ((${#existing[@]})); then
             git add "${existing[@]}"
+          fi
+          if [ -d localdata/archive ]; then
+            git add -A localdata/archive/
           fi
 
           if git diff --cached --quiet; then
