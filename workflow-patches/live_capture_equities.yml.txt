@@ -1,0 +1,227 @@
+name: Live Capture Equities
+
+on:
+  schedule:
+    # Primary (:40) + fallback (:50) slots across NYSE 15:40/15:50 ET near-close
+    # in both EDT (19:40/19:50 UTC) and EST (20:40/20:50 UTC), plus 12:40/12:50 ET
+    # early-close sessions and midday stop-ratchet passes (16:40/16:50 & 17:40/17:50 UTC).
+    - cron: "40 16,17,19,20 * * 1-5"
+    - cron: "50 16,17,19,20 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      strategy:
+        description: "Strategy engine to run (locked live candidate: dual_sleeve)"
+        required: false
+        default: "dual_sleeve"
+        type: choice
+        options:
+          - etf_momentum
+          - dual_sleeve
+          - monitored
+      near_close_minutes:
+        description: "Final minutes before NYSE close allowed for daily entries/rebalances"
+        required: false
+        default: "25"
+      live_symbols:
+        description: "Symbols to capture (space-separated)"
+        required: false
+        default: "SPY QQQ IWM DIA GLD IEF TLT USO XLK XLF XLE XLI XLV XLY XLP XLU XLRE XLC XME XOP XRT SMH IYT XBI KRE"
+
+concurrency:
+  group: live-capture
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  PYTHONPATH: src
+
+jobs:
+  live-capture:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+
+      # Scheduled runs can be queued with an older event SHA. The concurrency
+      # group serializes runs, but checkout still uses that original SHA. Refresh
+      # from the branch head before touching shared journal/stop state.
+      - name: Sync latest branch state before processing
+        run: |
+          branch="${GITHUB_REF_NAME:-main}"
+          git fetch --no-tags origin "+refs/heads/${branch}:refs/remotes/origin/${branch}"
+          git reset --hard "refs/remotes/origin/${branch}"
+          echo "Synced operational state to $(git rev-parse --short HEAD) on ${branch}."
+
+      - name: Setup Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6.3.0
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: requirements.lock
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install --require-hashes -r requirements.lock
+
+      - name: Check NYSE regular session status for scheduled triggers
+        id: nyse_gate
+        run: |
+          if [ "${{ github.event_name }}" != "schedule" ]; then
+            echo "active=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          ACTIVE=$(python3 -c "import sys; sys.path.insert(0, 'scripts'); import paper_trade; print('true' if paper_trade.is_nyse_rth_open() else 'false')")
+          echo "active=$ACTIVE" >> "$GITHUB_OUTPUT"
+          if [ "$ACTIVE" != "true" ]; then
+            echo "NYSE regular trading hours closed for this UTC cron slot; skipping scheduled pass."
+          fi
+
+      - name: Restore warehouse cache
+        if: ${{ steps.nyse_gate.outputs.active == 'true' }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: localdata/warehouse
+          key: research-warehouse-equities-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: |
+            research-warehouse-equities-${{ runner.os }}-
+            research-warehouse-v4-${{ runner.os }}-live-capture-equities-
+
+      # Operational paper state (`trade_journal.csv`, `paper_trade_log.csv`,
+      # `stop_state.json`, `stopout_journal.json`, `cooldown_journal.json`) is
+      # tracked directly in git on `main` — never overwritten from Actions cache.
+      # Aged audit-log rows rotate into localdata/archive/paper_trade_log/YYYY-MM.csv.gz
+      # (scripts/rotate_audit_log.py, before the commit step) and are committed once.
+
+      - name: Verify required secrets
+        if: ${{ steps.nyse_gate.outputs.active == 'true' }}
+        env:
+          ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
+          ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+          TIINGO_API_KEY: ${{ secrets.TIINGO_API_KEY }}
+        run: |
+          : "${ALPACA_API_KEY:?Missing repository secret ALPACA_API_KEY}"
+          : "${ALPACA_SECRET_KEY:?Missing repository secret ALPACA_SECRET_KEY}"
+          : "${TIINGO_API_KEY:?Missing repository secret TIINGO_API_KEY}"
+
+      - name: Guard against tracked secrets
+        if: ${{ steps.nyse_gate.outputs.active == 'true' }}
+        run: |
+          if git ls-files --error-unmatch .env >/dev/null 2>&1; then
+            echo "::error::.env is tracked by git. Remove it with: git rm --cached .env"
+            exit 1
+          fi
+
+      - name: Ingest completed daily bars for ETF universe and open positions
+        if: ${{ steps.nyse_gate.outputs.active == 'true' }}
+        env:
+          ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
+          ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+          TIINGO_API_KEY: ${{ secrets.TIINGO_API_KEY }}
+        run: |
+          SYMBOLS=$(echo "${{ inputs.live_symbols || 'SPY QQQ IWM DIA GLD IEF TLT USO XLK XLF XLE XLI XLV XLY XLP XLU XLRE XLC XME XOP XRT SMH IYT XBI KRE' }}" | tr ' ' '\n' | grep -v '^$' | sort -u | tr '\n' ' ')
+          echo "Capturing completed 1d bars for active symbols (plus open positions): $SYMBOLS"
+          python scripts/capture_bars.py --symbols $SYMBOLS --timeframes 1d --days 1825 --skip-postprocess
+
+      - name: Run daily strategy and protective stop/exit management
+        if: ${{ steps.nyse_gate.outputs.active == 'true' }}
+        env:
+          ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
+          ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+          TIINGO_API_KEY: ${{ secrets.TIINGO_API_KEY }}
+        run: |
+          python scripts/paper_trade.py \
+            --strategy "${{ inputs.strategy || 'dual_sleeve' }}" \
+            --near-close-minutes "${{ inputs.near_close_minutes || '25' }}" \
+            --max-notional 25000 --max-open 5 --max-daily-loss 1000 \
+            --cooldown-seconds 3600 --auto-sizing-equity --risk-fraction 0.005 \
+            --max-per-group 2 \
+            --max-per-sector 2 \
+            --trail-atr-mult 3.0 --breakeven-trigger-r 1.0 \
+            --max-aggregate-risk-pct 0.03 --whipsaw-limit 2 \
+            --cost-spread-bps 1.0 --cost-slippage-bps 1.0
+
+      - name: ROI watchdog audit (unmatched lots)
+        if: ${{ steps.nyse_gate.outputs.active == 'true' }}
+        continue-on-error: true
+        run: python scripts/roi_watchdog.py --max-lot-age-days 30
+
+      - name: Rotate audit log into monthly gzip archives
+        if: ${{ steps.nyse_gate.outputs.active == 'true' }}
+        run: python scripts/rotate_audit_log.py --apply
+
+      - name: Save warehouse cache
+        if: ${{ steps.nyse_gate.outputs.active == 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: localdata/warehouse
+          key: research-warehouse-equities-${{ runner.os }}-${{ github.run_id }}
+
+      - name: Commit operational state outputs to git
+        if: ${{ steps.nyse_gate.outputs.active == 'true' }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          python scripts/delta_spike_guard.py
+
+          files=(
+            localdata/trade_journal.csv
+            localdata/paper_trade_log.csv
+            localdata/stop_state.json
+            localdata/stopout_journal.json
+            localdata/cooldown_journal.json
+          )
+          existing=()
+          for f in "${files[@]}"; do
+            [ -e "$f" ] && existing+=("$f")
+          done
+          if ((${#existing[@]})); then
+            git add "${existing[@]}"
+          fi
+          if [ -d localdata/archive ]; then
+            git add -A localdata/archive/
+          fi
+
+          if git diff --cached --quiet; then
+            echo "No workflow output changes to commit." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          {
+            echo "## Live capture output changes"
+            echo
+            git diff --cached --stat
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          git commit -m "chore(live-capture): update workflow output [skip ci]"
+          branch="${GITHUB_REF_NAME:-main}"
+          for attempt in 1 2 3; do
+            git fetch --no-tags origin "+refs/heads/${branch}:refs/remotes/origin/${branch}"
+
+            if ! git rebase "refs/remotes/origin/${branch}"; then
+              git rebase --abort || true
+              echo "::error::Operational output conflicts with newer ${branch}; refusing to overwrite journal rows."
+              echo "### ERROR: Operational output rebase conflicted; state remains on runner" >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
+
+            if git push origin "HEAD:refs/heads/${branch}"; then
+              echo "Operational state committed to origin/${branch}."
+              exit 0
+            fi
+
+            if [ "$attempt" = 3 ]; then
+              echo "::error::git push failed after 3 attempts; broker state updated but operational commit was not pushed"
+              echo "### ERROR: Operational state git push failed after 3 attempts" >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
+            sleep $((attempt * 5))
+          done
