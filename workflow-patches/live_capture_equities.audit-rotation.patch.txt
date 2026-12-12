@@ -1,0 +1,43 @@
+# Audit-log archival rotation — workflow patch for operator apply
+# GitHub App cannot push workflow changes (no `workflows` scope).
+# Apply on top of current main with:
+#   git apply workflow-patches/live_capture_equities.audit-rotation.patch.txt
+# or paste the hunks into .github/workflows/live_capture_equities.yml manually.
+# Adds: (1) "Rotate audit log into monthly gzip archives" step before "Save warehouse cache";
+#       (2) git add -A localdata/archive/ in the commit step; (3) header comment note.
+# Inert by inspection until applied: scripts/rotate_audit_log.py is called by nothing until then.
+
+diff --git a/.github/workflows/live_capture_equities.yml b/.github/workflows/live_capture_equities.yml
+index feeb174..4001093 100644
+--- a/.github/workflows/live_capture_equities.yml
++++ b/.github/workflows/live_capture_equities.yml
+@@ -97,6 +97,8 @@ jobs:
+       # Operational paper state (`trade_journal.csv`, `paper_trade_log.csv`,
+       # `stop_state.json`, `stopout_journal.json`, `cooldown_journal.json`) is
+       # tracked directly in git on `main` — never overwritten from Actions cache.
++      # Aged audit-log rows rotate into localdata/archive/paper_trade_log/YYYY-MM.csv.gz
++      # (scripts/rotate_audit_log.py, before the commit step) and are committed once.
+ 
+       - name: Verify required secrets
+         if: ${{ steps.nyse_gate.outputs.active == 'true' }}
+@@ -151,6 +153,10 @@ jobs:
+         continue-on-error: true
+         run: python scripts/roi_watchdog.py --max-lot-age-days 30
+ 
++      - name: Rotate audit log into monthly gzip archives
++        if: ${{ steps.nyse_gate.outputs.active == 'true' }}
++        run: python scripts/rotate_audit_log.py --apply
++
+       - name: Save warehouse cache
+         if: ${{ steps.nyse_gate.outputs.active == 'true' }}
+         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+@@ -180,6 +186,9 @@ jobs:
+           if ((${#existing[@]})); then
+             git add "${existing[@]}"
+           fi
++          if [ -d localdata/archive ]; then
++            git add -A localdata/archive/
++          fi
+ 
+           if git diff --cached --quiet; then
+             echo "No workflow output changes to commit." | tee -a "$GITHUB_STEP_SUMMARY"
