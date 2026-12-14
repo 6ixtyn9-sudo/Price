@@ -13,20 +13,6 @@
     "opened_at": "2026-11-30T20:54:17.217719+00:00",
     "updated_at": "2026-11-30T20:54:17.217719+00:00"
   },
-  "XRT": {
-    "symbol": "XRT",
-    "side": "long",
-    "qty": 88.0,
-    "entry_price": 89.92,
-    "initial_stop_price": 84.40928969247001,
-    "current_stop_price": 84.40928969247001,
-    "r_per_share": 5.510710307529995,
-    "stage": "initial",
-    "extreme_price": 89.92,
-    "stop_order_id": "344b59c3-70a7-4bc3-96e6-85f29f70d75b",
-    "opened_at": "2026-11-30T20:54:17.643597+00:00",
-    "updated_at": "2026-11-30T20:54:17.643597+00:00"
-  },
   "XLE": {
     "symbol": "XLE",
     "side": "long",
