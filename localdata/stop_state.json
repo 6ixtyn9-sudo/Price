@@ -1,16 +1,1 @@
-{
-  "XLV": {
-    "symbol": "XLV",
-    "side": "long",
-    "qty": 57.0,
-    "entry_price": 184.3,
-    "initial_stop_price": 175.7928654261998,
-    "current_stop_price": 175.7928654261998,
-    "r_per_share": 8.507134573800224,
-    "stage": "initial",
-    "extreme_price": 184.3,
-    "stop_order_id": "58fba1f0-ef22-4aae-b28c-5d57591b82f3",
-    "opened_at": "2026-11-30T20:54:17.217719+00:00",
-    "updated_at": "2026-11-30T20:54:17.217719+00:00"
-  }
-}
+{}
