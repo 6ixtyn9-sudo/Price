@@ -1,1 +1,30 @@
-{}
+{
+  "XLV": {
+    "symbol": "XLV",
+    "side": "long",
+    "qty": 66.0,
+    "entry_price": 178.649848,
+    "initial_stop_price": 171.40724596080838,
+    "current_stop_price": 171.40724596080838,
+    "r_per_share": 7.242602039191622,
+    "stage": "initial",
+    "extreme_price": 178.649848,
+    "stop_order_id": "f71eb0a0-970a-44a6-bd41-09c44ad8ce70",
+    "opened_at": "2026-12-22T20:54:32.266311+00:00",
+    "updated_at": "2026-12-22T20:54:32.266311+00:00"
+  },
+  "XLY": {
+    "symbol": "XLY",
+    "side": "long",
+    "qty": 96.0,
+    "entry_price": 118.01,
+    "initial_stop_price": 112.96780958579765,
+    "current_stop_price": 112.96780958579765,
+    "r_per_share": 5.042190414202352,
+    "stage": "initial",
+    "extreme_price": 118.01,
+    "stop_order_id": "dd8dd14d-cc16-4369-8baf-679acff54ba9",
+    "opened_at": "2026-12-22T20:54:32.445655+00:00",
+    "updated_at": "2026-12-22T20:54:32.445655+00:00"
+  }
+}
