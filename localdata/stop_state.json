@@ -26,5 +26,19 @@
     "stop_order_id": "dd8dd14d-cc16-4369-8baf-679acff54ba9",
     "opened_at": "2026-12-22T20:54:32.445655+00:00",
     "updated_at": "2026-12-22T20:54:32.445655+00:00"
+  },
+  "USO": {
+    "symbol": "USO",
+    "side": "long",
+    "qty": 49.0,
+    "entry_price": 136.806735,
+    "initial_stop_price": 127.08173107631139,
+    "current_stop_price": 127.08173107631139,
+    "r_per_share": 9.725003923688616,
+    "stage": "initial",
+    "extreme_price": 136.806735,
+    "stop_order_id": "489f6c54-51fe-41a9-bf7a-604bb3e0c81a",
+    "opened_at": "2026-12-24T17:54:41.240718+00:00",
+    "updated_at": "2026-12-24T17:54:41.240718+00:00"
   }
 }
