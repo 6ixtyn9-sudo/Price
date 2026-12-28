@@ -26,5 +26,19 @@
     "stop_order_id": "489f6c54-51fe-41a9-bf7a-604bb3e0c81a",
     "opened_at": "2026-12-24T17:54:41.240718+00:00",
     "updated_at": "2026-12-24T17:54:41.240718+00:00"
+  },
+  "XLY": {
+    "symbol": "XLY",
+    "side": "long",
+    "qty": 104.0,
+    "entry_price": 118.57,
+    "initial_stop_price": 113.94030914983225,
+    "current_stop_price": 113.94030914983225,
+    "r_per_share": 4.629690850167754,
+    "stage": "initial",
+    "extreme_price": 118.57,
+    "stop_order_id": "e18efc30-2223-421b-b52f-ef3f32faceb1",
+    "opened_at": "2026-12-28T20:54:25.166584+00:00",
+    "updated_at": "2026-12-28T20:54:25.166584+00:00"
   }
 }
